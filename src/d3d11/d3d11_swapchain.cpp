@@ -259,7 +259,11 @@ namespace dxvk {
     const DXGI_PRESENT_PARAMETERS*  pPresentParameters) {
     HRESULT hr = S_OK;
 
-    if (m_device->getDeviceStatus() != VK_SUCCESS)
+    VkResult deviceStatus = m_device->getDeviceStatus();
+
+    if (deviceStatus == VK_ERROR_DEVICE_LOST)
+      hr = DXGI_ERROR_DEVICE_REMOVED;
+    else if (deviceStatus != VK_SUCCESS)
       hr = DXGI_ERROR_DEVICE_RESET;
 
     if (PresentFlags & DXGI_PRESENT_TEST) {
@@ -459,6 +463,9 @@ namespace dxvk {
     Rc<DxvkImage> backBuffer;
 
     VkResult status = m_presenter->acquireNextImage(sync, backBuffer);
+
+    if (status == VK_ERROR_DEVICE_LOST)
+      return DXGI_ERROR_DEVICE_REMOVED;
 
     if (status < 0)
       return E_FAIL;

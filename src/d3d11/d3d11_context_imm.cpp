@@ -197,6 +197,9 @@ namespace dxvk {
     if (!fence)
       return E_INVALIDARG;
 
+    if (unlikely(m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+      return DXGI_ERROR_DEVICE_REMOVED;
+
     EmitCs([
       cFence = fence->GetFence(),
       cValue = Value
@@ -220,6 +223,9 @@ namespace dxvk {
 
     if (!fence)
       return E_INVALIDARG;
+
+    if (unlikely(m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+      return DXGI_ERROR_DEVICE_REMOVED;
 
     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
       m_flushReason = "Fence wait";
@@ -428,9 +434,21 @@ namespace dxvk {
         ThrottleDiscard(bufferSize);
         return S_OK;
       } else {
+        bool isCpuRead = MapType == D3D11_MAP_READ || MapType == D3D11_MAP_READ_WRITE;
+
+        if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)) {
+          pMappedResource->pData = nullptr;
+          return DXGI_ERROR_DEVICE_REMOVED;
+        }
+
         if (!WaitForResource(*buffer, sequenceNumber, MapType, MapFlags)) {
           pMappedResource->pData = nullptr;
           return DXGI_ERROR_WAS_STILL_DRAWING;
+        }
+
+        if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)) {
+          pMappedResource->pData = nullptr;
+          return DXGI_ERROR_DEVICE_REMOVED;
         }
 
         pMappedResource->pData      = pResource->GetMapPtr();
@@ -497,6 +515,11 @@ namespace dxvk {
       if (pResource->Desc()->Usage != D3D11_USAGE_DEFAULT)
         return E_INVALIDARG;
     }
+
+    bool isCpuRead = MapType == D3D11_MAP_READ || MapType == D3D11_MAP_READ_WRITE;
+
+    if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+      return DXGI_ERROR_DEVICE_REMOVED;
 
     VkFormat packedFormat = m_parent->LookupPackedFormat(
       pResource->Desc()->Format, pResource->GetFormatMode()).Format;
@@ -625,6 +648,9 @@ namespace dxvk {
         }
       }
     }
+
+    if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+      return DXGI_ERROR_DEVICE_REMOVED;
 
     // Mark the subresource as successfully mapped
     pResource->NotifyMap(Subresource, MapType);
