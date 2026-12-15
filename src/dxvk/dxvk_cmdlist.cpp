@@ -212,7 +212,9 @@ namespace dxvk {
     auto vk = m_device->vkd();
 
     if (m_nextPrimary || m_nextSecondary) {
-      if (vk->vkResetCommandPool(vk->device(), m_commandPool, 0))
+      VkResult vr = vk->vkResetCommandPool(vk->device(), m_commandPool, 0);
+
+      if (vr && m_device->getDeviceStatus() != VK_ERROR_DEVICE_LOST)
         throw DxvkError("DxvkCommandPool: Failed to reset command pool");
 
       m_nextPrimary = 0;
@@ -298,10 +300,12 @@ namespace dxvk {
         sparseBind->waitSemaphore(semaphores.graphics, timelines.graphics);
         sparseBind->waitSemaphore(semaphores.transfer, timelines.transfer);
 
-        sparseBind->signalSemaphore(semaphores.graphics, ++timelines.graphics);
+        sparseBind->signalSemaphore(semaphores.graphics, timelines.graphics + 1);
 
         if ((status = sparseBind->submit(m_device, sparse.queueHandle)))
           return status;
+
+        timelines.graphics += 1;
 
         m_commandSubmission.waitSemaphore(semaphores.graphics,
           timelines.graphics, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
@@ -317,10 +321,12 @@ namespace dxvk {
       // transfer queue so that all subsequent commands get stalled as necessary.
       if (m_device->hasDedicatedTransferQueue() && !m_commandSubmission.isEmpty()) {
         m_commandSubmission.signalSemaphore(semaphores.transfer,
-          ++timelines.transfer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+          timelines.transfer + 1, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
         if ((status = m_commandSubmission.submit(m_device, transfer.queueHandle)))
           return status;
+
+        timelines.transfer += 1;
 
         m_commandSubmission.waitSemaphore(semaphores.transfer,
           timelines.transfer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
@@ -358,21 +364,25 @@ namespace dxvk {
       }
 
       m_commandSubmission.signalSemaphore(semaphores.graphics,
-        ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+        timelines.graphics + 1, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
       // Finally, submit all graphics commands of the current submission
       if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle)))
         return status;
+
+      timelines.graphics += 1;
 
       // If there are WSI semaphores involved, do another submit only
       // containing a timeline semaphore signal so that we can be sure
       // that they are safe to use afterwards.
       if ((m_wsiSemaphores.present || m_wsiSemaphores.acquire) && isLast) {
         m_commandSubmission.signalSemaphore(semaphores.graphics,
-          ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+          timelines.graphics + 1, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
 
         if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle)))
           return status;
+
+        timelines.graphics += 1;
       }
 
       // Finally, submit semaphore wait on the transfer queue. If this

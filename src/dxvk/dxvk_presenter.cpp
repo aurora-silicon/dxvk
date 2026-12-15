@@ -107,6 +107,11 @@ namespace dxvk {
       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
         m_swapchain, std::numeric_limits<uint64_t>::max(),
         sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+
+      if (m_acquireStatus == VK_ERROR_DEVICE_LOST) {
+        m_device->notifyDeviceLost();
+        return m_acquireStatus;
+      }
     }
 
     // This is a normal occurence, but may be useful for
@@ -123,6 +128,9 @@ namespace dxvk {
       if (vr == VK_NOT_READY && hasSwapchain)
         Logger::info("Presenter: Surface does not allow swapchain creation.");
 
+      if (vr == VK_ERROR_DEVICE_LOST)
+        m_device->notifyDeviceLost();
+
       if (vr != VK_SUCCESS)
         return softError(vr);
 
@@ -131,6 +139,9 @@ namespace dxvk {
       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
         m_swapchain, std::numeric_limits<uint64_t>::max(),
         sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+
+      if (m_acquireStatus == VK_ERROR_DEVICE_LOST)
+        m_device->notifyDeviceLost();
 
       if (m_acquireStatus < 0) {
         Logger::info(str::format("Presenter: Got ", m_acquireStatus, " from fresh swapchain"));
@@ -343,6 +354,9 @@ namespace dxvk {
       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
         m_swapchain, std::numeric_limits<uint64_t>::max(),
         nextSync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+
+      if (m_acquireStatus == VK_ERROR_DEVICE_LOST)
+        m_device->notifyDeviceLost();
     }
 
     // Recreate the swapchain on the next acquire, even if we get suboptimal.
@@ -358,8 +372,29 @@ namespace dxvk {
     m_presentPending = false;
     m_presentRepaint = false;
 
-    m_surfaceCond.notify_one();
+    m_surfaceCond.notify_all();
     return status;
+  }
+
+
+  void Presenter::abortPresent(uint64_t frameId) {
+    if (frameId) {
+      if (m_frameThread.joinable()) {
+        PresenterFrame frame = { };
+        frame.frameId = frameId;
+        frame.result = VK_ERROR_DEVICE_LOST;
+        pushFrame(frame);
+      } else {
+        std::unique_lock lock(m_frameMutex);
+        m_lastCompleted = frameId;
+      }
+    }
+
+    std::lock_guard lock(m_surfaceMutex);
+    m_dirtySwapchain = true;
+    m_presentPending = false;
+    m_presentRepaint = false;
+    m_surfaceCond.notify_all();
   }
 
 
@@ -491,7 +526,7 @@ namespace dxvk {
   void Presenter::latencySleep() {
     std::unique_lock lock(m_surfaceMutex);
 
-    if (!m_latencySleepSupported)
+    if (!m_latencySleepSupported || m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)
       return;
 
     if (!m_latencySemaphore && createLatencySemaphore() != VK_SUCCESS)
@@ -501,7 +536,13 @@ namespace dxvk {
     info.signalSemaphore = m_latencySemaphore;
     info.value = m_latencySleepCounter + 1u;
 
-    m_vkd->vkLatencySleepNV(m_vkd->device(), m_swapchain, &info);
+    VkResult vr = m_vkd->vkLatencySleepNV(m_vkd->device(), m_swapchain, &info);
+
+    if (vr != VK_SUCCESS) {
+      if (vr == VK_ERROR_DEVICE_LOST)
+        m_device->notifyDeviceLost();
+      return;
+    }
 
     lock.unlock();
 
@@ -511,8 +552,11 @@ namespace dxvk {
     waitInfo.pValues = &info.value;
 
     auto t0 = dxvk::high_resolution_clock::now();
-    m_vkd->vkWaitSemaphores(m_vkd->device(), &waitInfo, ~0ull);
+    vr = m_vkd->vkWaitSemaphores(m_vkd->device(), &waitInfo, ~0ull);
     auto t1 = dxvk::high_resolution_clock::now();
+
+    if (vr == VK_ERROR_DEVICE_LOST)
+      m_device->notifyDeviceLost();
 
     lock.lock();
 
@@ -2095,11 +2139,15 @@ namespace dxvk {
     VkResult vr = m_vkd->vkWaitForFences(m_vkd->device(),
       1, &sync.fence, VK_TRUE, ~0ull);
 
-    if (vr)
-      Logger::err(str::format("Presenter: Failed to wait for WSI fence: ", vr));
+    if (vr == VK_ERROR_DEVICE_LOST) {
+      m_device->notifyDeviceLost();
+    } else {
+      if (vr)
+        Logger::err(str::format("Presenter: Failed to wait for WSI fence: ", vr));
 
-    if ((vr = m_vkd->vkResetFences(m_vkd->device(), 1, &sync.fence)))
-      Logger::err(str::format("Presenter: Failed to reset WSI fence: ", vr));
+      if ((vr = m_vkd->vkResetFences(m_vkd->device(), 1, &sync.fence)))
+        Logger::err(str::format("Presenter: Failed to reset WSI fence: ", vr));
+    }
 
     sync.fenceSignaled = VK_FALSE;
   }
@@ -2154,43 +2202,49 @@ namespace dxvk {
         }
       }
 
-      // If the frame is timed, wait for the calculated target time. This
-      // intentionally does not line up with vblank in fixed refresh rate
-      // scenarios and is done so that the application's render thread can
-      // see consistent frame pacing.
-      bool waited = frame.targetStage && waitUntilFrameTargetTime(frame);
+      if (frame.result != VK_ERROR_DEVICE_LOST && m_device->getDeviceStatus() != VK_ERROR_DEVICE_LOST) {
+        // If the frame is timed, wait for the calculated target time. This
+        // intentionally does not line up with vblank in fixed refresh rate
+        // scenarios and is done so that the application's render thread can
+        // see consistent frame pacing.
+        bool waited = frame.targetStage && waitUntilFrameTargetTime(frame);
 
-      // If we haven't waited yet, use present_wait to
-      bool isFifoMode = frame.mode == VK_PRESENT_MODE_FIFO_KHR
-                     || frame.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+        // If we haven't waited yet, use present_wait to
+        bool isFifoMode = frame.mode == VK_PRESENT_MODE_FIFO_KHR
+                       || frame.mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
 
-      if (!waited && isFifoMode && frame.result >= 0 && m_hasPresentWait) {
-        VkResult vr;
+        if (!waited && isFifoMode && frame.result >= 0 && m_hasPresentWait) {
+          VkResult vr;
 
-        if (m_device->features().khrPresentWait2.presentWait2) {
-          VkPresentWait2InfoKHR waitInfo = { VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR };
-          waitInfo.presentId = frame.frameId;
-          waitInfo.timeout = std::numeric_limits<uint64_t>::max();
+          if (m_device->features().khrPresentWait2.presentWait2) {
+            VkPresentWait2InfoKHR waitInfo = { VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR };
+            waitInfo.presentId = frame.frameId;
+            waitInfo.timeout = std::numeric_limits<uint64_t>::max();
 
-          vr = m_vkd->vkWaitForPresent2KHR(m_vkd->device(), m_swapchain, &waitInfo);
-        } else {
-          vr = m_vkd->vkWaitForPresentKHR(m_vkd->device(),
-            m_swapchain, frame.frameId, std::numeric_limits<uint64_t>::max());
+            vr = m_vkd->vkWaitForPresent2KHR(m_vkd->device(), m_swapchain, &waitInfo);
+          } else {
+            vr = m_vkd->vkWaitForPresentKHR(m_vkd->device(),
+              m_swapchain, frame.frameId, std::numeric_limits<uint64_t>::max());
+          }
+
+          if (vr == VK_ERROR_DEVICE_LOST)
+            m_device->notifyDeviceLost();
+          else if (vr < 0 && vr != VK_ERROR_OUT_OF_DATE_KHR && vr != VK_ERROR_SURFACE_LOST_KHR)
+            Logger::err(str::format("Presenter: vkWaitForPresentKHR failed: ", vr));
         }
 
-        if (vr < 0 && vr != VK_ERROR_OUT_OF_DATE_KHR && vr != VK_ERROR_SURFACE_LOST_KHR)
-          Logger::err(str::format("Presenter: vkWaitForPresentKHR failed: ", vr));
+        if (m_device->getDeviceStatus() != VK_ERROR_DEVICE_LOST) {
+          // Update timing feedback. There is no guarantee when data becomes available,
+          // but if timing is disabled then we should base feedback on present_wait.
+          updatePresentTimingFeedback(frame.frameId, frame.stageQueries);
+
+          // If we hit the present_wait path, issue another wait to deal with lower
+          // than native frame rate limits. We should do so *after* committing present
+          // timings so that reported timings are reasonably close to actual vblank.
+          if (!waited)
+            waitUntilFrameTargetTime(frame);
+        }
       }
-
-      // Update timing feedback. There is no guarantee when data becomes available,
-      // but if timing is disabled then we should base feedback on present_wait.
-      updatePresentTimingFeedback(frame.frameId, frame.stageQueries);
-
-      // If we hit the present_wait path, issue another wait to deal with lower
-      // than native frame rate limits. We should do so *after* committing present
-      // timings so that reported timings are reasonably close to actual vblank.
-      if (!waited)
-        waitUntilFrameTargetTime(frame);
 
       // Wake up any thread that may be waiting for the queue to become empty
       bool canSignal = false;

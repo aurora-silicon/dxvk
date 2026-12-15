@@ -211,6 +211,15 @@ namespace dxvk {
       const VkRectLayerKHR*         rects);
 
     /**
+     * \brief Aborts a pending present after device loss
+     *
+     * Unblocks waiters on the presenter surface and advances frame
+     * completion state without submitting to Vulkan.
+     * \param [in] frameId Frame number
+     */
+    void abortPresent(uint64_t frameId);
+
+    /**
      * \brief Signals a given frame
      *
      * Waits for the present operation to complete and then signals

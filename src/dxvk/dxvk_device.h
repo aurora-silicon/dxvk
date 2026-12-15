@@ -264,6 +264,16 @@ namespace dxvk {
     }
 
     /**
+     * \brief Marks device as lost
+     *
+     * Records \c VK_ERROR_DEVICE_LOST observed outside the
+     * submission queue (e.g. WSI, fences, events, or queries).
+     */
+    void notifyDeviceLost() {
+      m_submissionQueue.notifyError(VK_ERROR_DEVICE_LOST);
+    }
+
+    /**
      * \brief Queries mapped image subresource layout
      *
      * Assumes that the image tiling is linear even
