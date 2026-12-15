@@ -6,7 +6,7 @@ namespace dxvk {
   DxvkFence::DxvkFence(
           DxvkDevice*           device,
     const DxvkFenceCreateInfo&  info)
-  : m_vkd(device->vkd()), m_info(info) {
+  : m_device(device), m_vkd(device->vkd()), m_info(info) {
     VkSemaphoreTypeCreateInfo typeInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO };
     typeInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
     typeInfo.initialValue = info.initialValue;
@@ -86,6 +86,13 @@ namespace dxvk {
   void DxvkFence::enqueueWait(uint64_t value, DxvkFenceEvent&& event) {
     if (value > getValue()) {
       std::unique_lock<dxvk::mutex> lock(m_mutex);
+
+      if (m_deviceLost || m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST) {
+        lock.unlock();
+        event();
+        return;
+      }
+
       m_queue.emplace(value, std::move(event));
 
       if (!m_running) {
@@ -101,14 +108,24 @@ namespace dxvk {
   }
 
   void DxvkFence::wait(uint64_t value) {
+    if (m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)
+      return;
+
     VkSemaphoreWaitInfo waitInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
     waitInfo.semaphoreCount = 1;
     waitInfo.pSemaphores = &m_semaphore;
     waitInfo.pValues = &value;
-    VkResult vr = m_vkd->vkWaitSemaphores(
-      m_vkd->device(), &waitInfo, ~0ull);
 
-    if (vr != VK_SUCCESS) {
+    VkResult vr;
+
+    do {
+      vr = m_vkd->vkWaitSemaphores(
+        m_vkd->device(), &waitInfo, 10'000'000ull);
+    } while (vr == VK_TIMEOUT && m_device->getDeviceStatus() != VK_ERROR_DEVICE_LOST);
+
+    if (vr == VK_ERROR_DEVICE_LOST) {
+      m_device->notifyDeviceLost();
+    } else if (vr != VK_SUCCESS && vr != VK_TIMEOUT) {
       Logger::err(str::format("Failed to wait for semaphore: ", vr));
     }
   }
@@ -121,17 +138,36 @@ namespace dxvk {
     waitInfo.pSemaphores = &m_semaphore;
     waitInfo.pValues = &value;
 
+    auto drainOnLoss = [&] () {
+      m_deviceLost = true;
+
+      while (!m_queue.empty()) {
+        m_queue.top().event();
+        m_queue.pop();
+      }
+    };
+
     while (true) {
       std::unique_lock<dxvk::mutex> lock(m_mutex);
 
       m_condVar.wait(lock, [&]() { return !m_queue.empty() || !m_running; });
+
+      if (m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST) {
+        drainOnLoss();
+        return;
+      }
 
       // Query actual semaphore value and start from there, so that
       // we can skip over large increments in the semaphore value
       VkResult vr = m_vkd->vkGetSemaphoreCounterValue(m_vkd->device(), m_semaphore, &value);
 
       if (vr != VK_SUCCESS) {
-        Logger::err(str::format("Failed to query semaphore value: ", vr));
+        if (vr == VK_ERROR_DEVICE_LOST)
+          m_device->notifyDeviceLost();
+        else
+          Logger::err(str::format("Failed to query semaphore value: ", vr));
+
+        drainOnLoss();
         return;
       }
 
@@ -161,15 +197,28 @@ namespace dxvk {
         m_vkd->device(), &waitInfo, 10'000'000ull);
 
       if (vr != VK_SUCCESS && vr != VK_TIMEOUT) {
-        Logger::err(str::format("Failed to wait for semaphore: ", vr));
+        if (vr == VK_ERROR_DEVICE_LOST)
+          m_device->notifyDeviceLost();
+        else
+          Logger::err(str::format("Failed to wait for semaphore: ", vr));
+
+        lock.lock();
+        drainOnLoss();
         return;
       }
     }
   }
 
   uint64_t DxvkFence::getValue() {
+    if (m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)
+      return ~0ull;
+
     uint64_t value = 0;
     VkResult vr = m_vkd->vkGetSemaphoreCounterValue(m_vkd->device(), m_semaphore, &value);
+    if (vr == VK_ERROR_DEVICE_LOST) {
+      m_device->notifyDeviceLost();
+      return ~0ull;
+    }
     if (vr != VK_SUCCESS) {
       Logger::err(str::format("Failed to query semaphore value: ", vr));
     }

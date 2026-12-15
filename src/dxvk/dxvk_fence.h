@@ -134,6 +134,7 @@ namespace dxvk {
       bool operator >= (const QueueItem& item) const { return value >= item.value; }
     };
 
+    DxvkDevice*                     m_device;
     Rc<vk::DeviceFn>                m_vkd;
     DxvkFenceCreateInfo             m_info;
     VkSemaphore                     m_semaphore;
@@ -143,6 +144,7 @@ namespace dxvk {
     std::priority_queue<QueueItem, std::vector<QueueItem>, std::greater<>> m_queue;
 
     bool                            m_running    = false;
+    bool                            m_deviceLost = false;
 
     dxvk::mutex                     m_mutex;
     dxvk::condition_variable        m_condVar;
