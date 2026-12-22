@@ -91,6 +91,14 @@ namespace dxvk {
     // Get query status directly from the query object
     auto query = static_cast<D3D11Query*>(pAsync);
     HRESULT hr = query->GetData(pData, GetDataFlags);
+    if ((hr == S_OK || hr == S_FALSE) && query->HasEndSubmission()) {
+      D3D10DeviceLock lock = LockContext();
+      uint64_t ended = query->TakeEndSubmission();
+      // A first poll more than a full submission queue behind its End indicates
+      // that the application can overlap recording and submission with work.
+      if (ended && m_submissionId >= ended && m_submissionId - ended >= MaxNumQueuedCommandBuffers)
+        m_workerUntil = m_submissionId + MaxNumQueuedCommandBuffers;
+    }
     
     // If we're likely going to spin on the asynchronous object,
     // flush the context so that we're keeping the GPU busy.
@@ -139,6 +147,11 @@ namespace dxvk {
       return;
     
     auto query = static_cast<D3D11Query*>(pAsync);
+
+    if (query->IsEvent()) {
+      m_eventSubmission = m_submissionId + 1;
+      query->TrackEndSubmission(m_eventSubmission);
+    }
 
     if (unlikely(!query->DoEnd())) {
       EmitCs([cQuery = Com<D3D11Query, false>(query)]
@@ -980,6 +993,14 @@ namespace dxvk {
     // DXVK context also reset the corresponding dirty bits *before* performing the
     // bind operation, or otherwise an implicit flush can potentially override them.
     auto& dirtyState = m_state.lazy.bindingsDirty;
+    bool hasDirtyBindings = false;
+    for (uint32_t i = 0; i < D3D11ShaderTypeCount; i++)
+      hasDirtyBindings |= !dirtyState[D3D11ShaderType(i)].empty();
+
+    if (!hasDirtyBindings) {
+      m_state.lazy.shadersDirty = 0u;
+      return;
+    }
 
     EmitCs<false>([
       cDirtyState = dirtyState
@@ -1123,6 +1144,10 @@ namespace dxvk {
       ctx->flushCommandList(&debugLabel, cSubmissionId);
     });
 
+    // Replaying a single immediate chunk can avoid two thread handoffs before
+    // the application waits on its event. Keep multi-chunk flushes asynchronous.
+    if (m_eventSubmission == submissionId && m_csSeqNum == m_flushSeqNum && submissionId > m_workerUntil)
+      m_csChunk->allowCallerExecution();
     FlushCsChunk();
 
     // Notify flush tracker about the flush

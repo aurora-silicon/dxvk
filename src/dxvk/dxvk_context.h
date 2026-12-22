@@ -66,6 +66,10 @@ namespace dxvk {
      */
     void endFrame();
 
+    void setCallerSubmission(bool enabled) {
+      m_callerSubmission = enabled;
+    }
+
     /**
      * \brief Flushes command buffer
      * 
@@ -1320,7 +1324,7 @@ namespace dxvk {
     uint64_t                m_trackingId = 0u;
     uint64_t                m_submitWaitId = 0u;
     uint64_t                m_submitLastId = 0u;
-    Rc<DxvkFence>           m_trackingFence;
+    Rc<DxvkTrackingTimeline> m_trackingTimeline;
 
     uint32_t                m_renderPassIndex = 0u;
     uint32_t                m_unsynchronizedDrawCount = 0u;
@@ -1380,6 +1384,8 @@ namespace dxvk {
     DxvkDescriptorCopyWorker m_descriptorWorker;
 
     DxvkImplicitResolveTracker  m_implicitResolves;
+
+    bool                    m_callerSubmission = false;
 
     void blitImageFb(
             Rc<DxvkImageView>     dstView,

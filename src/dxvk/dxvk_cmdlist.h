@@ -232,8 +232,73 @@ namespace dxvk {
 
 
   /**
+   * \brief Submission timeline values of a context's command lists
+   *
+   * A context tags each command list with a tracking ID. A command list
+   * that transfers to a resource out of order has to wait for the earlier
+   * command list that last used it. Each command list records the graphics
+   * timeline value of its submission here, so that the wait can use the
+   * queue's own timeline semaphore. Only accessed while submitting, which
+   * the submission queue serializes.
+   */
+  class DxvkTrackingTimeline : public RcObject {
+    // Direct-mapped cache of recent submissions. Because splitCommands() can
+    // advance trackingId more than once inside a single command list, a slot
+    // replacement does not prove GPU completion and falls back conservatively.
+    constexpr static size_t EntryCount = 2u * MaxNumQueuedCommandBuffers;
+  public:
+
+    /**
+     * \brief Records a submitted command list
+     *
+     * \param [in] trackingId Tracking ID of the command list
+     * \param [in] value Graphics timeline value its submission signals
+     */
+    void record(uint64_t trackingId, uint64_t value) {
+      m_entries[trackingId % EntryCount] = { trackingId, value };
+      if (value > m_lastValue)
+        m_lastValue = value;
+    }
+
+    /**
+     * \brief Queries the timeline value to wait for
+     *
+     * \param [in] trackingId Tracking ID of a command list
+     *    submitted earlier than the one being submitted
+     * \returns Conservative graphics timeline value to wait for, or 0
+     *    if no graphics submission has been recorded yet
+     */
+    uint64_t lookup(uint64_t trackingId) const {
+      const auto& entry = m_entries[trackingId % EntryCount];
+
+      // Exact hit returns the producer's timeline value. If a later command
+      // list replaced the slot (entry.trackingId > trackingId), its timeline
+      // value is monotonically >= the replaced producer's and stays a safe
+      // conservative wait without assuming GPU completion from ID distance.
+      if (entry.trackingId >= trackingId)
+        return entry.value;
+
+      // Not recorded in this slot (for example an intermediate splitCommands
+      // ID). Wait conservatively for everything submitted so far.
+      return m_lastValue;
+    }
+
+  private:
+
+    struct Entry {
+      uint64_t trackingId = 0u;
+      uint64_t value      = 0u;
+    };
+
+    std::array<Entry, EntryCount> m_entries = { };
+    uint64_t m_lastValue = 0u;
+
+  };
+
+
+  /**
    * \brief Command list
-   * 
+   *
    * Stores a command buffer that a context can use to record Vulkan
    * commands. The command list shall also reference the resources
    * used by the recorded commands for automatic lifetime tracking.
@@ -246,6 +311,17 @@ namespace dxvk {
     
     DxvkCommandList(DxvkDevice* device);
     ~DxvkCommandList();
+
+    bool canSubmitInline() const {
+      if (m_cmdSubmissions.size() != 1 || !m_waitSemaphores.empty()
+       || m_wsiSemaphores.acquire || m_wsiSemaphores.present)
+        return false;
+
+      const auto& cmd = m_cmdSubmissions.front();
+      return !cmd.sparseBind && !cmd.syncSdma
+          && !cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::SdmaBarriers)]
+          && !cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::SdmaBuffer)];
+    }
     
     /**
      * \brief Submits command list
@@ -1324,6 +1400,19 @@ namespace dxvk {
       m_trackingId = id;
     }
 
+    /**
+     * \brief Sets the context's tracking timeline
+     *
+     * The submission records this command list's graphics timeline
+     * value there, and first waits for the given earlier command list.
+     * \param [in] timeline Tracking timeline of the recording context
+     * \param [in] waitId Tracking ID to wait for, or 0
+     */
+    void setTrackingTimeline(Rc<DxvkTrackingTimeline> timeline, uint64_t waitId) {
+      m_trackingTimeline = std::move(timeline);
+      m_trackingWaitId = waitId;
+    }
+
     void setDescriptorSyncHandle(sync::SyncPoint syncHandle) {
       m_descriptorSync = std::move(syncHandle);
     }
@@ -1364,6 +1453,9 @@ namespace dxvk {
 
     PresenterSync             m_wsiSemaphores = { };
     uint64_t                  m_trackingId = 0u;
+
+    Rc<DxvkTrackingTimeline>  m_trackingTimeline;
+    uint64_t                  m_trackingWaitId = 0u;
 
     DxvkObjectTracker         m_objectTracker;
     DxvkSignalTracker         m_signalTracker;

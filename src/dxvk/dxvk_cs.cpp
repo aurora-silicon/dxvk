@@ -115,21 +115,49 @@ namespace dxvk {
   
   
   uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
-    uint64_t seq;
+    std::unique_lock lock(m_mutex);
+    uint64_t seq = ++m_queueOrdered.seqDispatch;
 
-    { std::unique_lock<dxvk::mutex> lock(m_mutex);
-      seq = ++m_queueOrdered.seqDispatch;
-
+    if (!chunk->allowsCallerExecution() || !m_workerParked || m_callerActive
+     || m_stopped.load() || !m_queueOrdered.queue.empty() || !m_queueHighPrio.queue.empty()) {
       auto& entry = m_queueOrdered.queue.emplace_back();
       entry.chunk = std::move(chunk);
       entry.seq = seq;
 
       m_condOnAdd.notify_one();
+      lock.unlock();
+
+      if (seq >= MaxQueuedCsChunks)
+        synchronize(seq - MaxQueuedCsChunks);
+
+      return seq;
     }
 
-    if (seq >= MaxQueuedCsChunks)
-      synchronize(seq - MaxQueuedCsChunks);
-    
+    m_callerActive = true;
+    lock.unlock();
+    auto release = [&] {
+      m_context->setCallerSubmission(false);
+      lock.lock();
+      m_callerActive = false;
+      if (m_stopped.load() || !m_queueOrdered.queue.empty() || !m_queueHighPrio.queue.empty())
+        m_condOnAdd.notify_one();
+    };
+
+    try {
+      m_context->setCallerSubmission(true);
+      m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+      chunk->executeAll(m_context.ptr());
+      chunk = DxvkCsChunkRef();
+
+      std::lock_guard counterLock(m_counterMutex);
+      m_seqOrdered.store(seq);
+      m_condOnSync.notify_all();
+    } catch (...) {
+      release();
+      throw;
+    }
+
+    release();
     return seq;
   }
 
@@ -205,11 +233,11 @@ namespace dxvk {
       while (!m_stopped.load()) {
         { std::unique_lock<dxvk::mutex> lock(m_mutex);
 
-          auto pred = [this] { return
-              !m_queueOrdered.queue.empty()
-              || !m_queueHighPrio.queue.empty()
-              || m_stopped.load();
+          auto pred = [this] {
+            return !m_callerActive && (!m_queueOrdered.queue.empty()
+                || !m_queueHighPrio.queue.empty() || m_stopped.load());
           };
+          m_workerParked = true;
 
           if (unlikely(!pred())) {
             auto t0 = dxvk::high_resolution_clock::now();
@@ -221,6 +249,8 @@ namespace dxvk {
             auto t1 = dxvk::high_resolution_clock::now();
             m_device->addStatCtr(DxvkStatCounter::CsIdleTicks, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
           }
+
+          m_workerParked = false;
 
           std::swap(ordered, m_queueOrdered.queue);
           std::swap(highPrio, m_queueHighPrio.queue);

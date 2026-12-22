@@ -9,10 +9,17 @@
 #include "dxvk_descriptor.h"
 #include "dxvk_hash.h"
 
+#include "../util/util_error.h"
 #include "../util/util_time.h"
 
 namespace dxvk {
   
+  // Distinguish failed storage allocations from invalid resource descriptions.
+  class DxvkMemoryError : public DxvkError {
+  public:
+    using DxvkError::DxvkError;
+  };
+
   class DxvkMemoryAllocator;
   class DxvkSparsePageTable;
   class DxvkSharedAllocationCache;

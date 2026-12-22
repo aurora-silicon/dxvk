@@ -48,7 +48,20 @@ namespace dxvk {
             void*                             pData,
             UINT                              GetDataFlags);
     
+    void TrackEndSubmission(uint64_t id) {
+      m_endSubmission.store(id, std::memory_order_relaxed);
+    }
+
+    bool HasEndSubmission() const {
+      return m_endSubmission.load(std::memory_order_relaxed) != 0;
+    }
+
+    uint64_t TakeEndSubmission() {
+      return m_endSubmission.exchange(0, std::memory_order_relaxed);
+    }
+
     void DoDeferredEnd() {
+      TrackEndSubmission(0);
       m_state = D3D11_VK_QUERY_ENDED;
       m_resetCtr.fetch_add(1);
     }
@@ -108,6 +121,7 @@ namespace dxvk {
 
     D3D10Query m_d3d10;
 
+    std::atomic<uint64_t> m_endSubmission = { 0u };
     uint32_t m_stallMask = 0;
     bool     m_stallFlag = false;
 

@@ -667,7 +667,8 @@ namespace dxvk {
      */
     void submitCommandList(
       const Rc<DxvkCommandList>&      commandList,
-            uint64_t                  submissionId);
+            uint64_t                  submissionId,
+            bool                      callerSubmission = false);
 
     /**
      * \brief Sets queue submission timeout

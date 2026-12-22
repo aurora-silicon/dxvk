@@ -609,14 +609,17 @@ namespace dxvk {
 
   void DxvkDevice::submitCommandList(
     const Rc<DxvkCommandList>&      commandList,
-          uint64_t                  submissionId) {
+          uint64_t                  submissionId,
+          bool                      callerSubmission) {
     DxvkSubmitInfo submitInfo = { };
     submitInfo.cmdList = commandList;
+    submitInfo.callerSubmission = callerSubmission;
 
-    m_submissionQueue.submit(submitInfo, submissionId);
+    { std::lock_guard<sync::Spinlock> statLock(m_statLock);
+      m_statCounters.merge(commandList->statCounters());
+    }
 
-    std::lock_guard<sync::Spinlock> statLock(m_statLock);
-    m_statCounters.merge(commandList->statCounters());
+    m_submissionQueue.submit(std::move(submitInfo), submissionId);
   }
 
 
