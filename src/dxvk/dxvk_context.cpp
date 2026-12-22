@@ -75,8 +75,8 @@ namespace dxvk {
     if (m_device->debugFlags().test(DxvkDebugFlag::Capture))
       m_features.set(DxvkContextFeature::DebugUtils);
 
-    // Create timeline semaphore for resource tracking IDs
-    m_trackingFence = m_device->createFence(DxvkFenceCreateInfo());
+    // Graphics timeline values of submitted command lists, by tracking ID
+    m_trackingTimeline = new DxvkTrackingTimeline();
 
     // Set up renderdoc capture helper
     if (m_device->debugFlags().test(DxvkDebugFlag::Capture))
@@ -140,12 +140,10 @@ namespace dxvk {
   void DxvkContext::flushCommandList(
     const VkDebugUtilsLabelEXT*       reason,
           uint64_t                    submissionId) {
-    // If necessary, block any async queue on previous command completion
-    if (m_submitWaitId)
-      m_cmd->waitFence(m_trackingFence, std::exchange(m_submitWaitId, 0ull));
-
-    // Signal tracking timeline to current tracking ID
-    m_cmd->signalFence(m_trackingFence, m_trackingId);
+    // If necessary, block any async queue on previous command completion.
+    // The submission resolves this to a value on the queue's own timeline,
+    // which saves signaling a separate semaphore on every submission.
+    m_cmd->setTrackingTimeline(m_trackingTimeline, std::exchange(m_submitWaitId, 0ull));
     m_submitLastId = m_trackingId;
 
     // Flush pending descriptor updates and assign the sync
@@ -154,7 +152,7 @@ namespace dxvk {
                        DxvkContextFeature::DescriptorBuffer))
       m_cmd->setDescriptorSyncHandle(m_descriptorWorker.getSyncHandle());
 
-    m_device->submitCommandList(this->endRecording(reason), submissionId);
+    m_device->submitCommandList(this->endRecording(reason), submissionId, m_callerSubmission);
 
     // If we have a zero buffer, see if we can get rid of it
     freeZeroBuffer();

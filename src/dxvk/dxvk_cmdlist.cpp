@@ -280,6 +280,16 @@ namespace dxvk {
           m_commandSubmission.waitSemaphore(m_waitSemaphores[i].fence->handle(),
             m_waitSemaphores[i].value, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
         }
+
+        // Wait for the earlier command list that last used a
+        // resource this one transfers to out of order
+        uint64_t trackingValue = m_trackingWaitId
+          ? m_trackingTimeline->lookup(m_trackingWaitId) : 0u;
+
+        if (trackingValue) {
+          m_commandSubmission.waitSemaphore(semaphores.graphics,
+            trackingValue, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+        }
       }
 
       if (sparseBind) {
@@ -375,6 +385,10 @@ namespace dxvk {
           return status;
       }
     }
+
+    // Later command lists of the context may wait for this one
+    if (m_trackingTimeline)
+      m_trackingTimeline->record(m_trackingId, timelines.graphics);
 
     return VK_SUCCESS;
   }
@@ -481,6 +495,9 @@ namespace dxvk {
 
     m_waitSemaphores.clear();
     m_signalSemaphores.clear();
+
+    m_trackingTimeline = nullptr;
+    m_trackingWaitId = 0u;
 
     m_cmdSubmissions.clear();
     m_cmdSparseBinds.clear();

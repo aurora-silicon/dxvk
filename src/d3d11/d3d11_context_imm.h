@@ -128,6 +128,8 @@ namespace dxvk {
     uint64_t                m_submissionId = 0ull;
 
     uint64_t                m_flushSeqNum = 0ull;
+    uint64_t                m_eventSubmission = 0ull;
+    uint64_t                m_workerUntil = 0ull;
     GpuFlushTracker         m_flushTracker;
 
     Rc<sync::Fence>         m_stagingBufferFence;

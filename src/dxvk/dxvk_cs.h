@@ -183,6 +183,7 @@ namespace dxvk {
     /// Indicates that the submitted chunk will
     /// no longer be needed after one submission.
     SingleUse,
+    AllowCallerExecution,
   };
 
   using DxvkCsChunkFlags = Flags<DxvkCsChunkFlag>;
@@ -308,6 +309,15 @@ namespace dxvk {
      * \param [in] ctx The context
      */
     void executeAll(DxvkContext* ctx);
+
+    void allowCallerExecution() {
+      if (m_flags.test(DxvkCsChunkFlag::SingleUse))
+        m_flags.set(DxvkCsChunkFlag::AllowCallerExecution);
+    }
+
+    bool allowsCallerExecution() const {
+      return m_flags.test(DxvkCsChunkFlag::AllowCallerExecution);
+    }
     
     /**
      * \brief Resets chunk
@@ -582,6 +592,8 @@ namespace dxvk {
 
     std::atomic<bool>           m_stopped     = { false };
     std::atomic<bool>           m_hasHighPrio = { false };
+    bool                        m_workerParked = false;
+    bool                        m_callerActive = false;
 
     alignas(CACHE_LINE_SIZE)
     dxvk::mutex                 m_mutex;

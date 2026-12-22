@@ -52,12 +52,23 @@ namespace dxvk {
     std::unique_lock<dxvk::mutex> lock(m_mutex);
 
     m_finishCond.wait(lock, [this] {
-      return m_submitQueue.size() + m_finishQueue.size() <= MaxNumQueuedCommandBuffers;
+      return m_submitQueue.size() + m_finishQueue.size() + m_callerActive <= MaxNumQueuedCommandBuffers;
     });
 
     DxvkSubmitEntry entry = { };
     entry.timeline = submissionId;
     entry.submit = std::move(submitInfo);
+
+    std::unique_lock queueLock(m_mutexQueue, std::defer_lock);
+    if (entry.submit.callerSubmission && !m_callback
+     && !m_callerActive && m_submitQueue.empty() && m_lastError.load() == VK_SUCCESS && !m_stopped.load()
+     && entry.submit.cmdList->canSubmitInline() && !m_externalQueueHeld.load() && queueLock.try_lock()) {
+      // Count the caller reservation until it is handed to the completion worker.
+      m_callerActive = true;
+      lock.unlock();
+      processEntry(std::move(entry), std::move(queueLock));
+      return;
+    }
 
     m_submitQueue.push(std::move(entry));
     m_appendCond.notify_all();
@@ -85,7 +96,7 @@ namespace dxvk {
     std::unique_lock<dxvk::mutex> lock(m_mutex);
 
     m_submitCond.wait(lock, [this] {
-      return m_submitQueue.empty();
+      return !m_callerActive && m_submitQueue.empty();
     });
   }
 
@@ -94,7 +105,7 @@ namespace dxvk {
     std::unique_lock<dxvk::mutex> lock(m_mutex);
 
     m_submitCond.wait(lock, [this] {
-      return m_submitQueue.empty();
+      return !m_callerActive && m_submitQueue.empty();
     });
 
     m_finishCond.wait(lock, [this] {
@@ -105,6 +116,7 @@ namespace dxvk {
 
   void DxvkSubmissionQueue::lockDeviceQueue() {
     m_mutexQueue.lock();
+    m_externalQueueHeld.store(true);
 
     if (m_callback)
       m_callback(true);
@@ -115,6 +127,7 @@ namespace dxvk {
     if (m_callback)
       m_callback(false);
 
+    m_externalQueueHeld.store(false);
     m_mutexQueue.unlock();
   }
 
@@ -134,7 +147,7 @@ namespace dxvk {
       { std::unique_lock<dxvk::mutex> lock(m_mutex);
 
         m_appendCond.wait(lock, [this] {
-          return m_stopped.load() || !m_submitQueue.empty();
+          return m_stopped.load() || (!m_callerActive && !m_submitQueue.empty());
         });
 
         if (m_stopped.load())
@@ -143,60 +156,72 @@ namespace dxvk {
         entry = std::move(m_submitQueue.front());
       }
 
-      // Submit command buffer to device. Don't submit anything after
-      // device loss so that drivers get a chance to recover
-      VkResult status = m_lastError;
-
-      if (status != VK_ERROR_DEVICE_LOST) {
-        std::lock_guard<dxvk::mutex> lock(m_mutexQueue);
-
-        if (m_callback)
-          m_callback(true);
-
-        if (entry.submit.cmdList != nullptr) {
-          status = entry.submit.cmdList->submit(
-            m_semaphores, m_timelines);
-          entry.timelines = m_timelines;
-        } else if (entry.present.presenter != nullptr) {
-          status = entry.present.presenter->presentImage(entry.present.frameId,
-            entry.present.latencyFrameId, entry.present.rects.size(),
-            entry.present.rects.data());
-        }
-
-        if (m_callback)
-          m_callback(false);
-      }
-
-      if (entry.timeline)
-        m_submitTimeline.signal(entry.timeline);
-
-      if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
-        m_checkpoints->printHangInfo();
-
-      // On success, pass it on to the queue thread
-      { std::unique_lock<dxvk::mutex> lock(m_mutex);
-
-        bool doForward = (status == VK_SUCCESS) ||
-          (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);
-
-        if (doForward) {
-          m_finishQueue.push(std::move(entry));
-        } else {
-          Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
-          m_lastError = status;
-
-          if (status != VK_ERROR_DEVICE_LOST)
-            m_device->waitForIdle();
-        }
-
-        m_submitQueue.pop();
-        m_submitCond.notify_all();
-      }
-
-      // Good time to invoke allocator tasks now since we
-      // expect this to get called somewhat periodically.
-      m_device->m_objects.memoryManager().performTimedTasks();
+      processEntry(std::move(entry), std::unique_lock(m_mutexQueue, std::defer_lock));
     }
+  }
+
+
+  void DxvkSubmissionQueue::processEntry(
+          DxvkSubmitEntry entry, std::unique_lock<dxvk::mutex> queueLock) {
+    // Submit command buffer to device. Don't submit anything after
+    // device loss so that drivers get a chance to recover
+    const bool fromCaller = queueLock.owns_lock();
+    VkResult status = m_lastError;
+
+    if (status != VK_ERROR_DEVICE_LOST) {
+      if (!queueLock.owns_lock())
+        queueLock.lock();
+
+      if (m_callback)
+        m_callback(true);
+
+      if (entry.submit.cmdList != nullptr) {
+        status = entry.submit.cmdList->submit(
+          m_semaphores, m_timelines);
+        entry.timelines = m_timelines;
+      } else if (entry.present.presenter != nullptr) {
+        status = entry.present.presenter->presentImage(entry.present.frameId,
+          entry.present.latencyFrameId, entry.present.rects.size(),
+          entry.present.rects.data());
+      }
+
+      if (m_callback)
+        m_callback(false);
+    }
+
+    if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST && entry.submit.cmdList) {
+      auto vk = m_device->vkd();
+      if (vk->vkDeviceWaitIdle(vk->device()) != VK_SUCCESS)
+        status = VK_ERROR_DEVICE_LOST;
+    }
+    if (queueLock.owns_lock())
+      queueLock.unlock();
+
+    if (entry.timeline)
+      m_submitTimeline.signal(entry.timeline);
+
+    if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
+      m_checkpoints->printHangInfo();
+
+    // The allocator has a single maintenance deadline. The reserved queue head
+    // keeps it exclusive until this entry is forwarded and retired.
+    m_device->m_objects.memoryManager().performTimedTasks();
+    std::lock_guard lock(m_mutex);
+    if (status == VK_SUCCESS || (entry.present.presenter && status != VK_ERROR_DEVICE_LOST)) {
+      m_finishQueue.push(std::move(entry));
+    } else {
+      Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+      m_lastError = status;
+      m_finishCond.notify_all();
+    }
+    if (fromCaller) {
+      m_callerActive = false;
+      if (m_stopped.load() || !m_submitQueue.empty())
+        m_appendCond.notify_all();
+    } else {
+      m_submitQueue.pop();
+    }
+    m_submitCond.notify_all();
   }
   
   

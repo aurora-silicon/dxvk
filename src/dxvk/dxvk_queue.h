@@ -24,6 +24,7 @@ namespace dxvk {
    */
   struct DxvkSubmitInfo {
     Rc<DxvkCommandList> cmdList;
+    bool callerSubmission = false;
   };
   
   
@@ -196,6 +197,9 @@ namespace dxvk {
     std::queue<DxvkSubmitEntry> m_submitQueue;
     std::queue<DxvkSubmitEntry> m_finishQueue;
 
+    bool m_callerActive = false;
+    std::atomic<bool> m_externalQueueHeld = { false };
+
     dxvk::thread                m_submitThread;
     dxvk::thread                m_finishThread;
 
@@ -204,6 +208,7 @@ namespace dxvk {
     uint64_t                    m_submissionTimeout = 5'000'000'000ull;
 
     void submitCmdLists();
+    void processEntry(DxvkSubmitEntry entry, std::unique_lock<dxvk::mutex> queueLock);
 
     void finishCmdLists();
     
