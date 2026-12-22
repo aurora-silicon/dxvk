@@ -1559,6 +1559,9 @@ namespace dxvk {
 
     auto storage = image->allocateStorageWithUsage(usage, 0u);
 
+    if (!storage)
+      return false;
+
     DxvkRelocateImageInfo relocateInfo;
     relocateInfo.image = image;
     relocateInfo.storage = storage;
@@ -2458,6 +2461,10 @@ namespace dxvk {
         usageInfo.viewFormats = &format;
 
         auto newStorage = dstImage->allocateStorageWithUsage(usageInfo, 0u);
+
+        if (!newStorage)
+          continue;
+
         auto oldStorage = dstImage->assignStorageWithUsage(std::move(newStorage), usageInfo);
 
         m_descriptorState.dirtyViews(dstImage->getShaderStages());
@@ -10605,7 +10612,12 @@ namespace dxvk {
     }
 
     // Actually allocate and assign new backing storage
-    this->invalidateBuffer(&buffer, buffer.allocateStorage());
+    auto storage = buffer.allocateStorage();
+
+    if (!storage)
+      return DxvkCmdBuffer::ExecBuffer;
+
+    this->invalidateBuffer(&buffer, std::move(storage));
     return cmdBuffer;
   }
 

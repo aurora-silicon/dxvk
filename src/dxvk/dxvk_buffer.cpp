@@ -17,8 +17,6 @@ namespace dxvk {
     m_shaderStages  (util::shaderStages(createInfo.stages)),
     m_sharingMode   (device->getSharingMode()),
     m_info          (createInfo) {
-    m_allocator->registerResource(this);
-
     // Assign debug name to buffer
     if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
       m_debugName = createDebugName(createInfo.debugName);
@@ -31,7 +29,13 @@ namespace dxvk {
     m_info.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
 
     // Create and assign actual buffer resource
-    assignStorage(allocateStorage());
+    auto storage = allocateStorage();
+
+    if (!storage)
+      throw DxvkMemoryError("Failed to allocate buffer storage");
+
+    assignStorage(std::move(storage));
+    m_allocator->registerResource(this);
   }
 
 
@@ -48,8 +52,6 @@ namespace dxvk {
     m_sharingMode   (device->getSharingMode()),
     m_info          (createInfo),
     m_stableAddress (true) {
-    m_allocator->registerResource(this);
-
     DxvkAllocationInfo allocationInfo = { };
     allocationInfo.resourceCookie = cookie();
 
@@ -60,6 +62,7 @@ namespace dxvk {
     m_sharingMode.fill(info);
 
     assignStorage(allocator.importBufferResource(info, allocationInfo, importInfo));
+    m_allocator->registerResource(this);
   }
 
 

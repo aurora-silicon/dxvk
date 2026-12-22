@@ -127,8 +127,6 @@ namespace dxvk {
     m_memoryFlags   (memFlags),
     m_shaderStages  (util::shaderStages(createInfo.stages)),
     m_info          (createInfo) {
-    m_allocator->registerResource(this);
-
     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
     m_unifiedLayoutAvailable = device->features().khrUnifiedImageLayouts.unifiedImageLayouts;
 
@@ -160,7 +158,13 @@ namespace dxvk {
     m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import)
       ? m_info.initialLayout : m_info.layout;
 
-    assignStorage(allocateStorage());
+    auto storage = allocateStorage();
+
+    if (!storage)
+      throw DxvkMemoryError("Failed to allocate image storage");
+
+    assignStorage(std::move(storage));
+    m_allocator->registerResource(this);
   }
 
 
@@ -177,8 +181,6 @@ namespace dxvk {
     m_info          (createInfo),
     m_stableAddress (true),
     m_globalLayout  (createInfo.initialLayout) {
-    m_allocator->registerResource(this);
-
     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
 
     // Create backing storage for existing image resource
@@ -187,6 +189,7 @@ namespace dxvk {
 
     VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());
     assignStorage(m_allocator->importImageResource(imageInfo, allocationInfo, imageHandle));
+    m_allocator->registerResource(this);
   }
 
 
