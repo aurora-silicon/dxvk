@@ -138,6 +138,18 @@ namespace dxvk {
   }
 
 
+  VkResult DxvkSubmissionQueue::recordError(VkResult status) {
+    VkResult expected = m_lastError.load();
+
+    while (expected != VK_ERROR_DEVICE_LOST && expected != status) {
+      if (m_lastError.compare_exchange_weak(expected, status))
+        return expected;
+    }
+
+    return expected;
+  }
+
+
   void DxvkSubmissionQueue::submitCmdLists() {
     env::setThreadName("dxvk-submit");
 
@@ -166,7 +178,7 @@ namespace dxvk {
     // Submit command buffer to device. Don't submit anything after
     // device loss so that drivers get a chance to recover
     const bool fromCaller = queueLock.owns_lock();
-    VkResult status = m_lastError;
+    VkResult status = m_lastError.load();
 
     if (status != VK_ERROR_DEVICE_LOST) {
       if (!queueLock.owns_lock())
@@ -187,6 +199,8 @@ namespace dxvk {
 
       if (m_callback)
         m_callback(false);
+    } else if (entry.present.presenter != nullptr) {
+      entry.present.presenter->abortPresent(entry.present.frameId);
     }
 
     if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST && entry.submit.cmdList) {
@@ -200,28 +214,40 @@ namespace dxvk {
     if (entry.timeline)
       m_submitTimeline.signal(entry.timeline);
 
-    if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
-      m_checkpoints->printHangInfo();
+    bool isFatalError = status != VK_SUCCESS &&
+      (!entry.present.presenter || status == VK_ERROR_DEVICE_LOST);
+
+    if (isFatalError) {
+      VkResult prevError = recordError(status);
+
+      if (prevError != status) {
+        Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+
+        if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
+          m_checkpoints->printHangInfo();
+      }
+    }
+
+    entry.result = status;
 
     // The allocator has a single maintenance deadline. The reserved queue head
     // keeps it exclusive until this entry is forwarded and retired.
     m_device->m_objects.memoryManager().performTimedTasks();
-    std::lock_guard lock(m_mutex);
-    if (status == VK_SUCCESS || (entry.present.presenter && status != VK_ERROR_DEVICE_LOST)) {
+
+    // Always forward to the queue thread so tracked resources are released,
+    // queued signals and frame latency fences fire, and waiters unblock.
+    { std::lock_guard lock(m_mutex);
       m_finishQueue.push(std::move(entry));
-    } else {
-      Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
-      m_lastError = status;
-      m_finishCond.notify_all();
+
+      if (fromCaller) {
+        m_callerActive = false;
+        if (m_stopped.load() || !m_submitQueue.empty())
+          m_appendCond.notify_all();
+      } else {
+        m_submitQueue.pop();
+      }
+      m_submitCond.notify_all();
     }
-    if (fromCaller) {
-      m_callerActive = false;
-      if (m_stopped.load() || !m_submitQueue.empty())
-        m_appendCond.notify_all();
-    } else {
-      m_submitQueue.pop();
-    }
-    m_submitCond.notify_all();
   }
   
   
@@ -255,32 +281,42 @@ namespace dxvk {
         VkResult status = m_lastError.load();
 
         if (status != VK_ERROR_DEVICE_LOST) {
-          std::array<VkSemaphore, 2> semaphores = { m_semaphores.graphics, m_semaphores.transfer };
-          std::array<uint64_t, 2> timelines = { entry.timelines.graphics, entry.timelines.transfer };
+          if (entry.result == VK_SUCCESS) {
+            std::array<VkSemaphore, 2> semaphores = { m_semaphores.graphics, m_semaphores.transfer };
+            std::array<uint64_t, 2> timelines = { entry.timelines.graphics, entry.timelines.transfer };
 
-          VkSemaphoreWaitInfo waitInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
-          waitInfo.semaphoreCount = semaphores.size();
-          waitInfo.pSemaphores = semaphores.data();
-          waitInfo.pValues = timelines.data();
+            VkSemaphoreWaitInfo waitInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+            waitInfo.semaphoreCount = semaphores.size();
+            waitInfo.pSemaphores = semaphores.data();
+            waitInfo.pValues = timelines.data();
 
-          // Treat a timeout here as DEVICE_LOST. Sometimes we just don't get
-          // DEVICE_LOST from the driver for some reason.
-          status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
+            // Treat a timeout here as DEVICE_LOST. Sometimes we just don't get
+            // DEVICE_LOST from the driver for some reason.
+            status = vk->vkWaitSemaphores(vk->device(), &waitInfo, submissionTimeout);
 
-          if (status == VK_TIMEOUT) {
-            Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
-            status = VK_ERROR_DEVICE_LOST;
+            if (status == VK_TIMEOUT) {
+              Logger::err("DxvkSubmissionQueue: Timeout occured, GPU likely hung.");
+              status = VK_ERROR_DEVICE_LOST;
+            }
+          } else {
+            status = entry.result;
           }
         }
 
-        if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
-          m_checkpoints->printHangInfo();
-
         if (status != VK_SUCCESS) {
-          m_lastError = status;
+          VkResult prevError = recordError(status);
 
-          if (status != VK_ERROR_DEVICE_LOST)
-            m_device->waitForIdle();
+          if (status == VK_ERROR_DEVICE_LOST) {
+            if (prevError != VK_ERROR_DEVICE_LOST && m_checkpoints)
+              m_checkpoints->printHangInfo();
+          } else if (entry.result == VK_SUCCESS) {
+            lockDeviceQueue();
+            VkResult idleStatus = vk->vkDeviceWaitIdle(vk->device());
+            unlockDeviceQueue();
+
+            if (idleStatus == VK_ERROR_DEVICE_LOST)
+              recordError(idleStatus);
+          }
         }
       } else if (entry.present.presenter != nullptr) {
         // Signal the frame and then immediately destroy the reference.

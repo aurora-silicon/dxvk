@@ -135,6 +135,10 @@ namespace dxvk {
       return flush ? D3DERR_DEVICELOST : S_FALSE;
     }
 
+    if (unlikely(m_parent->GetDXVKDevice()->getDeviceStatus() == VK_ERROR_DEVICE_LOST)) {
+      return D3DERR_DEVICELOST;
+    }
+
     if (m_state == D3D9_VK_QUERY_CACHED) {
       // Query data was already retrieved once.
       // Use cached query data to prevent having to check the VK event
@@ -182,8 +186,11 @@ namespace dxvk {
     if (m_queryType == D3DQUERYTYPE_EVENT) {
       DxvkGpuEventStatus status = m_event[0]->test();
 
-      if (status == DxvkGpuEventStatus::Invalid)
-        return D3DERR_INVALIDCALL;
+      if (status == DxvkGpuEventStatus::Invalid) {
+        return m_parent->GetDXVKDevice()->getDeviceStatus() == VK_ERROR_DEVICE_LOST
+          ? D3DERR_DEVICELOST
+          : D3DERR_INVALIDCALL;
+      }
 
       bool signaled = status == DxvkGpuEventStatus::Signaled;
 
@@ -204,8 +211,11 @@ namespace dxvk {
         DxvkGpuQueryStatus status = m_query[i]->getData(queryData[i]);
 
         if (status == DxvkGpuQueryStatus::Invalid
-         || status == DxvkGpuQueryStatus::Failed)
-          return D3DERR_INVALIDCALL;
+         || status == DxvkGpuQueryStatus::Failed) {
+          return m_parent->GetDXVKDevice()->getDeviceStatus() == VK_ERROR_DEVICE_LOST
+            ? D3DERR_DEVICELOST
+            : D3DERR_INVALIDCALL;
+        }
 
         if (status == DxvkGpuQueryStatus::Pending)
           return S_FALSE;

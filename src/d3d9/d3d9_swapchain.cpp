@@ -117,6 +117,12 @@ namespace dxvk {
     if (unlikely(m_parent->IsDeviceLost()))
       return D3DERR_DEVICELOST;
 
+    if (unlikely(m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)) {
+      return m_parent->IsD3DCompatibile(D3DCompatibility::D3D9Ex)
+        ? D3DERR_DEVICEREMOVED
+        : D3DERR_DEVICELOST;
+    }
+
     // If we have no backbuffers, error out.
     // This handles the case where a ::Reset failed due to OOM
     // or whatever.
@@ -190,6 +196,13 @@ namespace dxvk {
       UpdateWindowedRefreshRate();
       UpdateTargetFrameRate(presentInterval);
       PresentImage(presentInterval);
+
+      if (unlikely(m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)) {
+        return m_parent->IsD3DCompatibile(D3DCompatibility::D3D9Ex)
+          ? D3DERR_DEVICEREMOVED
+          : D3DERR_DEVICELOST;
+      }
+
       return D3D_OK;
     } catch (const DxvkError& e) {
       Logger::err(e.message());

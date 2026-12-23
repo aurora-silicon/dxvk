@@ -39,6 +39,9 @@ namespace dxvk {
     if (!m_ended)
       return DxvkGpuQueryStatus::Invalid;
 
+    if (m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)
+      return DxvkGpuQueryStatus::Failed;
+
     // Accumulate query data from all available queries
     DxvkGpuQueryStatus status = accumulateQueryDataLocked();
 
@@ -100,7 +103,10 @@ namespace dxvk {
 
     if (result == VK_NOT_READY)
       return DxvkGpuQueryStatus::Pending;
-    else if (result != VK_SUCCESS)
+    else if (result == VK_ERROR_DEVICE_LOST) {
+      m_device->notifyDeviceLost();
+      return DxvkGpuQueryStatus::Failed;
+    } else if (result != VK_SUCCESS)
       return DxvkGpuQueryStatus::Failed;
 
     // Add numbers to the destination structure

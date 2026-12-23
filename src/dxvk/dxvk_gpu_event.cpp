@@ -46,6 +46,11 @@ namespace dxvk {
     if (!m_gpuEvent)
       return DxvkGpuEventStatus::Invalid;
 
+    if (m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST) {
+      m_gpuEvent = nullptr;
+      return DxvkGpuEventStatus::Invalid;
+    }
+
     // Query current event status and recycle
     // it as soon as a signal is observed.
     auto vk = m_device->vkd();
@@ -60,6 +65,11 @@ namespace dxvk {
 
       case VK_EVENT_RESET:
         return DxvkGpuEventStatus::Pending;
+
+      case VK_ERROR_DEVICE_LOST:
+        m_device->notifyDeviceLost();
+        m_gpuEvent = nullptr;
+        return DxvkGpuEventStatus::Invalid;
 
       default:
         return DxvkGpuEventStatus::Invalid;

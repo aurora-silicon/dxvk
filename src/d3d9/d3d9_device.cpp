@@ -226,6 +226,9 @@ namespace dxvk {
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::TestCooperativeLevel() {
     D3D9DeviceLock lock = LockDevice();
 
+    if (unlikely(m_dxvkDevice->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+      return D3DERR_DRIVERINTERNALERROR;
+
     // Equivelant of D3D11/DXGI present tests. We can always present.
     if (likely(m_deviceLostState == D3D9DeviceLostState::Ok)) {
       return D3D_OK;
@@ -4271,6 +4274,9 @@ namespace dxvk {
 
 
   HRESULT STDMETHODCALLTYPE D3D9DeviceEx::CheckDeviceState(HWND hDestinationWindow) {
+    if (unlikely(m_dxvkDevice->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+      return D3DERR_DEVICEREMOVED;
+
     static bool s_errorShown = false;
 
     if (!std::exchange(s_errorShown, true))
