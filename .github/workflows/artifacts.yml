@@ -1,21 +1,53 @@
 name: Artifacts (Package)
 
-on: [push, pull_request, workflow_dispatch]
+# A pull request builds through its own event. Without the branch filter, every
+# commit pushed to one was built a second time for the push.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Both containers can write here; the user of the Steam Runtime's is not root.
+  CCACHE_DIR: /tmp/ccache
+  CCACHE_MAXSIZE: 500M
+  CCACHE_COMPILERCHECK: content
+  CCACHE_NOHASHDIR: 1
+  CCACHE_SLOPPINESS: time_macros,file_macro,locale,pch_defines,include_file_ctime,include_file_mtime
+  # These compilers are wrapper scripts, which don't change with the compiler behind
+  # them. So the release is part of the compiler cache's key.
+  LLVM_MINGW: 20260908
 
 jobs:
   artifacts-mingw-w64:
     runs-on: ubuntu-latest
     container: archlinux/archlinux:base-devel
+    env:
+      # ccache runs the preprocessor to find a file's headers, but clang refuses -E
+      # with -marm64x, so nothing in that build was cacheable. Depend mode takes the
+      # headers from the compiler's dependency file instead. With -marm64x, clang
+      # compiles twice but writes that file for the arm64ec pass only: a header that
+      # only the aarch64 pass includes would go unnoticed. DXVK has none today.
+      CCACHE_DEPEND: 1
 
     steps:
     - name: Setup container
       run: |
-        pacman -Syu --needed --noconfirm git meson mingw-w64-gcc glslang hwdata
+        pacman -Syu --needed --noconfirm git meson mingw-w64-gcc glslang hwdata ccache
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
-        curl -LO https://github.com/mstorsjo/llvm-mingw/releases/download/20260908/llvm-mingw-20260908-ucrt-ubuntu-22.04-x86_64.tar.xz
+        curl -LO "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
         mkdir /opt/llvm-mingw
         tar -C /opt/llvm-mingw -xf llvm-mingw-*.tar.xz --strip-components=1
-    
+        # Meson runs the compilers its cross files name; these links put ccache in front.
+        mkdir /opt/ccache
+        for compiler in x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ i686-w64-mingw32-gcc i686-w64-mingw32-g++ \
+            arm64ec-w64-mingw32-gcc arm64ec-w64-mingw32-g++; do
+          ln -s /usr/bin/ccache "/opt/ccache/$compiler"
+        done
+        echo /opt/ccache >> "$GITHUB_PATH"
+        echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+
     - name: Checkout code
       id: checkout-code
       uses: actions/checkout@v6
@@ -26,6 +58,14 @@ jobs:
     - name: Setup problem matcher
       uses: Joshua-Ashton/gcc-problem-matcher@master
 
+    # Only main saves the compiler cache; pull requests start from main's newest.
+    - name: Restore the compiler cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: /tmp/ccache
+        key: ccache-mingw-v1-llvm-mingw-${{ env.LLVM_MINGW }}-${{ github.run_id }}
+        restore-keys: ccache-mingw-v1-llvm-mingw-${{ env.LLVM_MINGW }}-
+
     - name: Build release
       id: build-release
       run: |
@@ -33,6 +73,17 @@ jobs:
         export VERSION_NAME="${GITHUB_REF##*/}-${GITHUB_SHA##*/}"
         ./package-release.sh ${VERSION_NAME} build --no-package --build-arm64x
         echo "VERSION_NAME=${VERSION_NAME}" >> $GITHUB_ENV
+
+    - name: Show the compiler cache's use
+      # The counters are part of the cache: clear them, so that each run shows its own.
+      run: ccache --show-stats --zero-stats
+
+    - name: Save the compiler cache
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: /tmp/ccache
+        key: ccache-mingw-v1-llvm-mingw-${{ env.LLVM_MINGW }}-${{ github.run_id }}
 
     - name: Upload artifacts
       id: upload-artifacts
@@ -59,13 +110,36 @@ jobs:
     - name: Setup problem matcher
       uses: Joshua-Ashton/gcc-problem-matcher@master
 
+    # Only main saves the compiler cache; pull requests start from main's newest.
+    - name: Restore the compiler cache
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: /tmp/ccache
+        key: ccache-sniper-v1-${{ github.run_id }}
+        restore-keys: ccache-sniper-v1-
+
     - name: Build release
       id: build-release
       shell: bash
+      env:
+        CC: ccache gcc
+        CXX: ccache g++
       run: |
+        export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
         export VERSION_NAME="${GITHUB_REF##*/}-${GITHUB_SHA##*/}"
         ./package-native.sh ${VERSION_NAME} build
         echo "VERSION_NAME=${VERSION_NAME}" >> $GITHUB_ENV
+
+    - name: Show the compiler cache's use
+      # The counters are part of the cache: clear them, so that each run shows its own.
+      run: ccache --show-stats --zero-stats
+
+    - name: Save the compiler cache
+      if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      with:
+        path: /tmp/ccache
+        key: ccache-sniper-v1-${{ github.run_id }}
 
     - name: Upload artifacts
       id: upload-artifacts
