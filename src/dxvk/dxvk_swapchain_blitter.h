@@ -175,6 +175,12 @@ namespace dxvk {
     void setCursorPos(
             VkRect2D            rect);
 
+    /**
+     * \brief Checks whether gamma ramp or cursor compositing is active
+     * \returns \c true if a gamma ramp or software cursor needs to be applied
+     */
+    bool hasEffects();
+
   private:
 
     struct SpecConstants {

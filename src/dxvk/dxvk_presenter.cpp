@@ -386,7 +386,7 @@ namespace dxvk {
         pushFrame(frame);
       } else {
         std::unique_lock lock(m_frameMutex);
-        m_lastCompleted = frameId;
+        m_lastCompleted = std::max(m_lastCompleted, frameId);
       }
     }
 
@@ -398,20 +398,55 @@ namespace dxvk {
   }
 
 
+  void Presenter::cancelAcquire(bool acquireConsumed) {
+    std::lock_guard lock(m_surfaceMutex);
+
+    if (acquireConsumed) {
+      m_dirtySwapchain = true;
+      m_acquireStatus = VK_NOT_READY;
+      m_needsWaitIdleOnDestroy = true;
+    }
+
+    m_presentPending = false;
+    m_surfaceCond.notify_all();
+  }
+
+
+  void Presenter::skipPresent(uint64_t frameId) {
+    if (!frameId)
+      return;
+
+    if (m_frameThread.joinable()) {
+      PresenterFrame frame = { };
+      frame.frameId = frameId;
+      frame.result = VK_NOT_READY;
+      frame.skipped = true;
+      pushFrame(frame);
+    } else {
+      std::unique_lock lock(m_frameMutex);
+      m_lastCompleted = std::max(m_lastCompleted, frameId);
+    }
+
+    signalFrame(frameId);
+  }
+
+
   void Presenter::signalFrame(uint64_t frameId) {
     if (m_signal == nullptr || !frameId)
       return;
 
-    bool canSignal = false;
+    uint64_t signalId = 0u;
 
     { std::unique_lock lock(m_frameMutex);
 
-      m_lastSignaled = frameId;
-      canSignal = m_lastCompleted >= frameId;
+      m_lastSignaled = std::max(m_lastSignaled, frameId);
+
+      if (m_lastCompleted >= frameId)
+        signalId = std::min(m_lastCompleted, m_lastSignaled);
     }
 
-    if (canSignal)
-      m_signal->signal(frameId);
+    if (signalId)
+      m_signal->signal(signalId);
   }
 
 
@@ -632,6 +667,16 @@ namespace dxvk {
 
     if (m_preferredExtent != extent) {
       m_preferredExtent = extent;
+      m_dirtySwapchain = true;
+    }
+  }
+
+
+  void Presenter::setImageUsage(VkImageUsageFlags usage) {
+    std::lock_guard lock(m_surfaceMutex);
+
+    if (m_preferredUsage != usage) {
+      m_preferredUsage = usage;
       m_dirtySwapchain = true;
     }
   }
@@ -914,6 +959,19 @@ namespace dxvk {
     formatList.viewFormatCount      = viewFormats.size();
     formatList.pViewFormats         = viewFormats.data();
 
+    VkImageUsageFlags extraUsage = m_preferredUsage & caps.surfaceCapabilities.supportedUsageFlags;
+
+    if (extraUsage) {
+      auto formatFeatures = m_device->adapter()->getFormatFeatures(surfaceFormat.format).optimal;
+
+      if (!(formatFeatures & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT))
+        extraUsage &= ~VK_IMAGE_USAGE_SAMPLED_BIT;
+      if (!(formatFeatures & VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT))
+        extraUsage &= ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      if (!(formatFeatures & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
+        extraUsage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    }
+
     VkSwapchainCreateInfoKHR swapInfo = { VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR };
     swapInfo.surface                = m_surface;
     swapInfo.minImageCount          = pickImageCount(minImageCount, maxImageCount);
@@ -922,7 +980,8 @@ namespace dxvk {
     swapInfo.imageExtent            = imageExtent;
     swapInfo.imageArrayLayers       = 1;
     swapInfo.imageUsage             = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
-                                    | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                                    | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                                    | extraUsage;
     swapInfo.imageSharingMode       = VK_SHARING_MODE_EXCLUSIVE;
     swapInfo.preTransform           = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
     swapInfo.compositeAlpha         = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -2065,8 +2124,10 @@ namespace dxvk {
     // Without present fence support, waiting for the queue or device to go idle
     // is the only way to properly synchronize swapchain teardown. Care must be
     // taken not to call this method while the submission queue is locked.
-    if (!m_hasSwapchainMaintenance1)
+    if (!m_hasSwapchainMaintenance1 || m_needsWaitIdleOnDestroy) {
       m_device->waitForIdle();
+      m_needsWaitIdleOnDestroy = false;
+    }
 
     // Wait for the presentWait worker to finish using
     // the swapchain before destroying it.
@@ -2085,11 +2146,14 @@ namespace dxvk {
       m_vkd->vkDestroyFence(m_vkd->device(), sem.fence, nullptr);
     }
 
+    // Destroy imported image wrappers (and their cached VkImageViews)
+    // before destroying the swapchain that owns the VkImages.
+    m_images.clear();
+
     // The conditional is here because some third party layers don't properly handle null swapchains
     if (m_swapchain)
       m_vkd->vkDestroySwapchainKHR(m_vkd->device(), m_swapchain, nullptr);
 
-    m_images.clear();
     m_semaphores.clear();
     m_dynamicModes.clear();
 
@@ -2202,7 +2266,7 @@ namespace dxvk {
         }
       }
 
-      if (frame.result != VK_ERROR_DEVICE_LOST && m_device->getDeviceStatus() != VK_ERROR_DEVICE_LOST) {
+      if (!frame.skipped && frame.result != VK_ERROR_DEVICE_LOST && m_device->getDeviceStatus() != VK_ERROR_DEVICE_LOST) {
         // If the frame is timed, wait for the calculated target time. This
         // intentionally does not line up with vblank in fixed refresh rate
         // scenarios and is done so that the application's render thread can
@@ -2253,7 +2317,7 @@ namespace dxvk {
         m_frameQueuePopId += 1u;
         m_frameDrain.notify_one();
 
-        m_lastCompleted = frame.frameId;
+        m_lastCompleted = std::max(m_lastCompleted, frame.frameId);
         canSignal = m_lastSignaled >= frame.frameId;
       }
 

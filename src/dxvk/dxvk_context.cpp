@@ -170,6 +170,218 @@ namespace dxvk {
     return m_cmd;
   }
 
+
+  Rc<DxvkResourceAllocation> DxvkContext::attachDirectSwapchainImage(
+    const Rc<DxvkImage>&            backBuffer,
+    const Rc<DxvkImage>&            swapImage,
+          VkSemaphore               acquire,
+          VkImageLayout&            prevLayout) {
+    if (m_cmd->hasWsiAcquireSemaphore())
+      flushCommandList(nullptr, 0u);
+
+    auto subresources = backBuffer->getAvailableSubresources();
+    bool hasPendingClear = findOverlappingDeferredClear(*backBuffer, subresources);
+    bool hasPendingWrite = resourceHasAccess(*backBuffer, subresources, DxvkAccess::Write, DxvkAccessOp::None);
+    bool inNonDefaultLayout = false;
+
+    for (const auto& e : m_nonDefaultLayoutImages) {
+      if (e == backBuffer) {
+        inNonDefaultLayout = true;
+        break;
+      }
+    }
+
+    if (hasPendingClear || hasPendingWrite || inNonDefaultLayout) {
+      endCurrentPass(true);
+
+      if (hasPendingClear)
+        flushDeferredClear(*backBuffer, subresources);
+
+      if (hasPendingWrite)
+        flushBarriers();
+
+      if (inNonDefaultLayout) {
+        transitionImageLayout(DxvkCmdBuffer::ExecBuffer, *backBuffer, subresources,
+          backBuffer->info().stages, backBuffer->info().access,
+          backBuffer->info().layout, backBuffer->info().stages, backBuffer->info().access, false);
+        flushImageLayoutTransitions(DxvkCmdBuffer::ExecBuffer);
+        eraseNonDefaultImageLayout(*backBuffer);
+      }
+    }
+
+    prevLayout = backBuffer->queryLayout(subresources);
+
+    Rc<DxvkResourceAllocation> prevStorage = backBuffer->assignStorage(swapImage->storage());
+    m_cmd->track(prevStorage);
+
+    backBuffer->trackLayout(subresources, VK_IMAGE_LAYOUT_UNDEFINED);
+    backBuffer->resetTracking();
+
+    if (backBuffer->info().usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
+      m_descriptorState.dirtyViews(backBuffer->getShaderStages());
+
+    m_cmd->setWsiAcquireSemaphore(acquire);
+    return prevStorage;
+  }
+
+
+  void DxvkContext::presentDirectSwapchainImage(
+    const Rc<DxvkImage>&            backBuffer,
+    const Rc<DxvkImage>&            swapImage,
+          Rc<DxvkResourceAllocation>&& privateStorage,
+          VkImageLayout             privateLayout,
+          VkSemaphore               present) {
+    if (m_cmd->hasWsiPresentSemaphore())
+      flushCommandList(nullptr, 0u);
+
+    auto subresources = backBuffer->getAvailableSubresources();
+
+    endCurrentPass(true);
+    flushDeferredClear(*backBuffer, subresources);
+    flushBarriers();
+    eraseNonDefaultImageLayout(*backBuffer);
+
+    VkImageLayout curLayout = backBuffer->queryLayout(subresources);
+
+    VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    barrier.srcStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.srcAccessMask       = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    barrier.dstStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    barrier.dstAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT;
+    barrier.oldLayout           = curLayout;
+    barrier.newLayout           = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image               = backBuffer->handle();
+    barrier.subresourceRange    = subresources;
+
+    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+    depInfo.imageMemoryBarrierCount = 1u;
+    depInfo.pImageMemoryBarriers    = &barrier;
+
+    m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
+
+    Rc<DxvkResourceAllocation> swapAlloc = backBuffer->assignStorage(std::move(privateStorage));
+    swapAlloc->assignResource(swapImage->cookie());
+
+    backBuffer->trackLayout(subresources, privateLayout);
+
+    if (privateLayout != backBuffer->info().layout && privateLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+      trackNonDefaultImageLayout(*backBuffer);
+
+    backBuffer->resetTracking();
+
+    if (backBuffer->info().usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
+      m_descriptorState.dirtyViews(backBuffer->getShaderStages());
+
+    m_cmd->setWsiPresentSemaphore(present);
+  }
+
+
+  void DxvkContext::detachDirectSwapchainImage(
+    const Rc<DxvkImage>&            backBuffer,
+    const Rc<DxvkImage>&            swapImage,
+          Rc<DxvkResourceAllocation>&& privateStorage,
+          VkImageLayout             privateLayout,
+          bool                      copyToPrivate) {
+    auto subresources = backBuffer->getAvailableSubresources();
+
+    endCurrentPass(true);
+    flushDeferredClear(*backBuffer, subresources);
+    flushBarriers();
+    eraseNonDefaultImageLayout(*backBuffer);
+
+    if (copyToPrivate) {
+      VkImageLayout curLayout = backBuffer->queryLayout(subresources);
+      VkImage srcHandle = backBuffer->handle();
+      VkImage dstHandle = privateStorage->getImageInfo().image;
+
+      std::array<VkImageMemoryBarrier2, 2> preBarriers = {{
+        { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 },
+        { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 },
+      }};
+
+      preBarriers[0].srcStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      preBarriers[0].srcAccessMask       = VK_ACCESS_2_MEMORY_WRITE_BIT;
+      preBarriers[0].dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      preBarriers[0].dstAccessMask       = VK_ACCESS_2_TRANSFER_READ_BIT;
+      preBarriers[0].oldLayout           = curLayout;
+      preBarriers[0].newLayout           = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      preBarriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      preBarriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      preBarriers[0].image               = srcHandle;
+      preBarriers[0].subresourceRange    = subresources;
+
+      preBarriers[1].srcStageMask        = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+      preBarriers[1].srcAccessMask       = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+      preBarriers[1].dstStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      preBarriers[1].dstAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+      preBarriers[1].oldLayout           = VK_IMAGE_LAYOUT_UNDEFINED;
+      preBarriers[1].newLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      preBarriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      preBarriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      preBarriers[1].image               = dstHandle;
+      preBarriers[1].subresourceRange    = subresources;
+
+      VkDependencyInfo preDep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+      preDep.imageMemoryBarrierCount = uint32_t(preBarriers.size());
+      preDep.pImageMemoryBarriers    = preBarriers.data();
+
+      m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &preDep);
+
+      VkImageCopy2 region = { VK_STRUCTURE_TYPE_IMAGE_COPY_2 };
+      region.srcSubresource = vk::pickSubresourceLayers(subresources, 0u);
+      region.dstSubresource = vk::pickSubresourceLayers(subresources, 0u);
+      region.extent         = backBuffer->info().extent;
+
+      VkCopyImageInfo2 copyInfo = { VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2 };
+      copyInfo.srcImage       = srcHandle;
+      copyInfo.srcImageLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+      copyInfo.dstImage       = dstHandle;
+      copyInfo.dstImageLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      copyInfo.regionCount    = 1u;
+      copyInfo.pRegions       = &region;
+
+      m_cmd->cmdCopyImage(DxvkCmdBuffer::ExecBuffer, &copyInfo);
+
+      VkImageMemoryBarrier2 postBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+      postBarrier.srcStageMask        = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+      postBarrier.srcAccessMask       = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+      postBarrier.dstStageMask        = backBuffer->info().stages;
+      postBarrier.dstAccessMask       = backBuffer->info().access;
+      postBarrier.oldLayout           = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+      postBarrier.newLayout           = backBuffer->info().layout;
+      postBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      postBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      postBarrier.image               = dstHandle;
+      postBarrier.subresourceRange    = subresources;
+
+      VkDependencyInfo postDep = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+      postDep.imageMemoryBarrierCount = 1u;
+      postDep.pImageMemoryBarriers    = &postBarrier;
+
+      m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &postDep);
+
+      privateLayout = backBuffer->info().layout;
+    }
+
+    Rc<DxvkResourceAllocation> swapAlloc = backBuffer->assignStorage(std::move(privateStorage));
+    swapAlloc->assignResource(swapImage->cookie());
+
+    if (copyToPrivate)
+      m_cmd->track(backBuffer, DxvkAccess::Write);
+
+    backBuffer->trackLayout(subresources, privateLayout);
+
+    if (privateLayout != backBuffer->info().layout && privateLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+      trackNonDefaultImageLayout(*backBuffer);
+
+    backBuffer->resetTracking();
+
+    if (backBuffer->info().usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT))
+      m_descriptorState.dirtyViews(backBuffer->getShaderStages());
+  }
+
   
   void DxvkContext::beginQuery(const Rc<DxvkQuery>& query) {
     m_queryManager.enableQuery(m_cmd, query);
@@ -188,6 +400,18 @@ namespace dxvk {
     const VkOffset3D*           srcOffsets,
           VkFilter              filter) {
     this->endCurrentPass(true);
+
+    if (unlikely(dstView->image()->hasDirectPresentTarget())) {
+      VkExtent3D dstExtent = dstView->image()->info().extent;
+      bool fullWrite = dstView->image() != srcView->image()
+                    && std::min(dstOffsets[0].x, dstOffsets[1].x) == 0
+                    && std::min(dstOffsets[0].y, dstOffsets[1].y) == 0
+                    && std::min(dstOffsets[0].z, dstOffsets[1].z) == 0
+                    && uint32_t(std::max(dstOffsets[0].x, dstOffsets[1].x)) == dstExtent.width
+                    && uint32_t(std::max(dstOffsets[0].y, dstOffsets[1].y)) == dstExtent.height
+                    && uint32_t(std::max(dstOffsets[0].z, dstOffsets[1].z)) == dstExtent.depth;
+      prepareDirectPresentWrite(*dstView->image(), false, fullWrite);
+    }
 
     auto mapping = util::resolveSrcComponentMapping(
       dstView->info().unpackSwizzle(),
@@ -336,6 +560,9 @@ namespace dxvk {
       return;
     }
 
+    if (clearAspects)
+      prepareDirectPresentWrite(*attachment.view->image(), false, true);
+
     // Check whether the render target view is an attachment
     // of the current framebuffer and is included entirely.
     // If not, we need to create a temporary framebuffer.
@@ -390,6 +617,12 @@ namespace dxvk {
           VkExtent3D            extent,
           VkImageAspectFlags    aspect,
           VkClearValue          value) {
+    if (unlikely(imageView->image()->hasDirectPresentTarget())) {
+      bool fullWrite = offset.x == 0 && offset.y == 0 && offset.z == 0
+                    && extent == imageView->image()->info().extent;
+      prepareDirectPresentWrite(*imageView->image(), false, fullWrite);
+    }
+
     const VkImageUsageFlags viewUsage = imageView->info().usage;
 
     if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
@@ -491,6 +724,12 @@ namespace dxvk {
           VkDeviceSize          rowAlignment,
           VkDeviceSize          sliceAlignment,
           VkFormat              srcFormat) {
+    if (unlikely(dstImage->hasDirectPresentTarget())) {
+      bool fullWrite = dstOffset.x == 0 && dstOffset.y == 0 && dstOffset.z == 0
+                    && dstImage->isFullSubresource(dstSubresource, dstExtent);
+      prepareDirectPresentWrite(*dstImage, false, fullWrite);
+    }
+
     bool useFb = !formatsAreBufferCopyCompatible(dstImage->info().format, srcFormat)
               || dstImage->info().sampleCount != VK_SAMPLE_COUNT_1_BIT;
 
@@ -513,6 +752,13 @@ namespace dxvk {
           VkImageSubresourceLayers srcSubresource,
           VkOffset3D            srcOffset,
           VkExtent3D            extent) {
+    if (unlikely(dstImage->hasDirectPresentTarget())) {
+      bool fullWrite = dstImage != srcImage
+                    && dstOffset.x == 0 && dstOffset.y == 0 && dstOffset.z == 0
+                    && dstImage->isFullSubresource(dstSubresource, extent);
+      prepareDirectPresentWrite(*dstImage, false, fullWrite);
+    }
+
     if (this->copyImageClear(dstImage, dstSubresource, dstOffset, extent, srcImage, srcSubresource)
      || this->copyImageInline(*dstImage, dstSubresource, dstOffset, *srcImage, srcSubresource, srcOffset, extent))
       return;
@@ -549,6 +795,8 @@ namespace dxvk {
           VkOffset3D            dstOffset,
           VkOffset3D            srcOffset,
           VkExtent3D            extent) {
+    prepareDirectPresentWrite(*dstImage, false, false);
+
     VkOffset3D loOvl = {
       std::max(dstOffset.x, srcOffset.x),
       std::max(dstOffset.y, srcOffset.y),
@@ -1488,6 +1736,10 @@ namespace dxvk {
       return true;
     }
 
+    // Detach any attached WSI swapchain storage before relocating
+    if (unlikely(image->hasDirectPresentTarget()))
+      image->getDirectPresentTarget()->prepareRelocate(*this, *image);
+
     // Some images have to stay in their place, we can't do much in that case.
     if (!image->canRelocate())
       return false;
@@ -1840,6 +2092,13 @@ namespace dxvk {
     // No-op, but legal
     if (!mode && !stencilMode)
       return;
+
+    if (unlikely(dstImage->hasDirectPresentTarget())) {
+      bool fullWrite = dstImage != srcImage
+                    && region.dstOffset.x == 0 && region.dstOffset.y == 0 && region.dstOffset.z == 0
+                    && dstImage->isFullSubresource(region.dstSubresource, region.extent);
+      prepareDirectPresentWrite(*dstImage, false, fullWrite);
+    }
 
     // Check whether the given resolve modes are supported for render pass resolves
     bool useFb = false;
@@ -2750,11 +3009,14 @@ namespace dxvk {
           VkDeviceSize              sourceOffset,
           VkDeviceSize              subresourceAlignment,
           VkFormat                  format) {
+    prepareDirectPresentWrite(*image, false, false);
+
     // Always use framebuffer path for depth-stencil images since we know
     // they are writeable and can't use Vulkan transfer queues. Stencil
     // data is interleaved and needs to be decoded manually anyway.
     bool useFb = !formatsAreBufferCopyCompatible(image->info().format, format)
-              || image->info().sampleCount != VK_SAMPLE_COUNT_1_BIT;
+              || image->info().sampleCount != VK_SAMPLE_COUNT_1_BIT
+              || image->hasDirectPresentTarget();
 
     if (useFb)
       uploadImageFb(image, source, sourceOffset, subresourceAlignment, format);
@@ -6125,6 +6387,13 @@ namespace dxvk {
     if (!m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
         popDebugRegion(util::DxvkDebugLabelType::InternalBarrierControl);
+
+      for (uint32_t i = 0u; i < MaxNumRenderTargets; i++) {
+        const auto& colorTarget = m_state.om.framebufferInfo.getColorTarget(i);
+
+        if (colorTarget.view && unlikely(colorTarget.view->image()->hasDirectPresentTarget()))
+          prepareDirectPresentWrite(*colorTarget.view->image(), true, true);
+      }
 
       acquireShadowAttachments();
       prepareShaderReadableImages(true);
@@ -9512,6 +9781,18 @@ namespace dxvk {
   }
 
 
+  void DxvkContext::eraseNonDefaultImageLayout(
+      const DxvkImage&                image) {
+    for (size_t i = 0u; i < m_nonDefaultLayoutImages.size(); i++) {
+      if (m_nonDefaultLayoutImages[i] == &image) {
+        m_nonDefaultLayoutImages[i] = std::move(m_nonDefaultLayoutImages.back());
+        m_nonDefaultLayoutImages.pop_back();
+        return;
+      }
+    }
+  }
+
+
   bool DxvkContext::overlapsRenderTarget(
           DxvkImage&                image,
     const VkImageSubresourceRange&  subresources) {
@@ -10627,7 +10908,7 @@ namespace dxvk {
           bool                      discard,
           DxvkAccess                access) {
     // Sparse resources can alias, need to ignore.
-    if (unlikely(image.info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+    if (unlikely((image.info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) || image.hasDirectPresentTarget()))
       return DxvkCmdBuffer::ExecBuffer;
 
     // Reject any images that use non-default image layouts since
@@ -10697,7 +10978,8 @@ namespace dxvk {
           DxvkImage&                image) {
     // Sparse resources can alias, need to ignore.
     return !(image.isTracked(m_trackingId, DxvkAccess::Write))
-        && !(image.info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+        && !(image.info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+        && !image.hasDirectPresentTarget();
   }
 
 

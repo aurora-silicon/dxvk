@@ -9,6 +9,53 @@
 
 namespace dxvk {
 
+  class DxvkContext;
+  class DxvkImage;
+
+  /**
+   * \brief Direct swapchain present hook
+   *
+   * Attached to a swapchain back buffer image to allow rendering
+   * directly into an acquired WSI swapchain image on first write.
+   */
+  class DxvkDirectPresentTarget : public RcObject {
+  public:
+    virtual ~DxvkDirectPresentTarget() = default;
+
+    /**
+     * \brief Called before the image is written on the CS thread
+     *
+     * May acquire and attach a WSI swapchain image as backing storage.
+     * \param [in] ctx Active DXVK context
+     * \param [in] image Back buffer image being written
+     * \param [in] isRenderPass True when starting a graphics render pass
+     * \param [in] isFullWrite True when the write covers the full image
+     */
+    virtual void prepareWrite(
+            DxvkContext&        ctx,
+            DxvkImage&          image,
+            bool                isRenderPass,
+            bool                isFullWrite) = 0;
+
+    /**
+     * \brief Called before the image storage is relocated
+     *
+     * Must detach any attached WSI storage and preserve its contents
+     * in the image's private backing storage.
+     * \param [in] ctx Active DXVK context
+     * \param [in] image Back buffer image being relocated
+     */
+    virtual void prepareRelocate(
+            DxvkContext&        ctx,
+            DxvkImage&          image) = 0;
+
+    /**
+     * \brief Checks whether WSI swapchain storage is currently attached
+     * \returns \c true if backed by an acquired WSI swapchain image
+     */
+    virtual bool isAttached() const = 0;
+  };
+
   /**
    * \brief Image create info
    * 
@@ -842,6 +889,30 @@ namespace dxvk {
       return m_debugName.c_str();
     }
 
+    /**
+     * \brief Checks whether a direct present hook is attached
+     * \returns \c true if a direct present target is registered
+     */
+    bool hasDirectPresentTarget() const {
+      return m_directPresentTarget != nullptr;
+    }
+
+    /**
+     * \brief Retrieves direct present hook
+     * \returns Direct present target, or \c nullptr
+     */
+    DxvkDirectPresentTarget* getDirectPresentTarget() const {
+      return m_directPresentTarget.ptr();
+    }
+
+    /**
+     * \brief Sets direct present hook
+     * \param [in] target Direct present target, or \c nullptr to clear
+     */
+    void setDirectPresentTarget(Rc<DxvkDirectPresentTarget> target) {
+      m_directPresentTarget = std::move(target);
+    }
+
   private:
 
     Rc<vk::DeviceFn>            m_vkd;
@@ -858,6 +929,7 @@ namespace dxvk {
     bool                        m_unifiedLayoutAvailable = false;
 
     Rc<DxvkKeyedMutex>          m_mutex       = nullptr;
+    Rc<DxvkDirectPresentTarget> m_directPresentTarget = nullptr;
 
     DxvkResourceImageInfo       m_imageInfo   = { };
 

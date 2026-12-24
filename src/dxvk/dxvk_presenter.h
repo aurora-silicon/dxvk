@@ -72,6 +72,7 @@ namespace dxvk {
     uint64_t                deadlineHost    = 0u;
     uint64_t                timingDomainId  = 0u;
     VkPresentStageFlagsEXT  stageQueries    = 0u;
+    bool                    skipped         = false;
   };
 
   /**
@@ -220,6 +221,25 @@ namespace dxvk {
     void abortPresent(uint64_t frameId);
 
     /**
+     * \brief Cancels an acquired image that will not be presented
+     *
+     * Clears the pending-present guard so subsequent acquires or teardown
+     * will not block. If the GPU already waited on the acquire semaphore,
+     * the swapchain is marked dirty and will wait for idle before teardown.
+     * \param [in] acquireConsumed Whether the acquire semaphore was submitted
+     */
+    void cancelAcquire(bool acquireConsumed);
+
+    /**
+     * \brief Advances frame completion for a skipped present
+     *
+     * Used when image acquisition failed asynchronously on the CS thread
+     * so frame latency waiters do not stall.
+     * \param [in] frameId Frame number
+     */
+    void skipPresent(uint64_t frameId);
+
+    /**
      * \brief Signals a given frame
      *
      * Waits for the present operation to complete and then signals
@@ -265,6 +285,15 @@ namespace dxvk {
      * \param [in] extent Preferred surface extent
      */
     void setSurfaceExtent(VkExtent2D extent);
+
+    /**
+     * \brief Sets additional preferred swapchain image usage flags
+     *
+     * Requested usage flags will be masked against the surface's
+     * supported usage flags and format features during swapchain creation.
+     * \param [in] usage Additional image usage flags
+     */
+    void setImageUsage(VkImageUsageFlags usage);
 
     /**
      * \brief Sets HDR metadata
@@ -383,6 +412,7 @@ namespace dxvk {
 
     VkExtent2D                  m_preferredExtent = { };
     VkSurfaceFormatKHR          m_preferredFormat = { };
+    VkImageUsageFlags           m_preferredUsage = 0u;
     uint32_t                    m_preferredSyncInterval = 1u;
 
     bool                        m_calibrationWarned = false;
@@ -390,6 +420,7 @@ namespace dxvk {
 
     bool                        m_dirtySwapchain = false;
     bool                        m_dirtySurface = false;
+    bool                        m_needsWaitIdleOnDestroy = false;
 
     bool                        m_hasPresentId = false;
     bool                        m_hasPresentWait = false;

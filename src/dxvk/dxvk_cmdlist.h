@@ -500,6 +500,40 @@ namespace dxvk {
     }
 
     /**
+     * \brief Sets WSI acquire semaphore to wait on
+     *
+     * \param [in] acquire Acquire semaphore
+     */
+    void setWsiAcquireSemaphore(VkSemaphore acquire) {
+      m_wsiSemaphores.acquire = acquire;
+    }
+
+    /**
+     * \brief Sets WSI present semaphore to signal
+     *
+     * \param [in] present Present semaphore
+     */
+    void setWsiPresentSemaphore(VkSemaphore present) {
+      m_wsiSemaphores.present = present;
+    }
+
+    /**
+     * \brief Checks whether a WSI acquire semaphore is attached
+     * \returns \c true if an acquire semaphore is set
+     */
+    bool hasWsiAcquireSemaphore() const {
+      return m_wsiSemaphores.acquire != VK_NULL_HANDLE;
+    }
+
+    /**
+     * \brief Checks whether a WSI present semaphore is attached
+     * \returns \c true if a present semaphore is set
+     */
+    bool hasWsiPresentSemaphore() const {
+      return m_wsiSemaphores.present != VK_NULL_HANDLE;
+    }
+
+    /**
      * \brief Sets flag to stall transfer queue
      *
      * If set, the current submission will submit a semaphore

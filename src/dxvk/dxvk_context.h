@@ -89,8 +89,94 @@ namespace dxvk {
      * to the swap chain image and present after.
      */
     void synchronizeWsi(PresenterSync sync) {
+      if (m_cmd->hasWsiAcquireSemaphore() || m_cmd->hasWsiPresentSemaphore())
+        flushCommandList(nullptr, 0u);
+
       m_cmd->setWsiSemaphores(sync);
     }
+
+    /**
+     * \brief Attaches a WSI acquire semaphore to the current command list
+     *
+     * Flushes the current command list first if it already holds an
+     * acquire semaphore for another swap chain.
+     * \param [in] acquire Binary acquire semaphore to wait on
+     */
+    void synchronizeWsiAcquire(VkSemaphore acquire) {
+      if (m_cmd->hasWsiAcquireSemaphore())
+        flushCommandList(nullptr, 0u);
+
+      m_cmd->setWsiAcquireSemaphore(acquire);
+    }
+
+    /**
+     * \brief Attaches a WSI present semaphore to the current command list
+     *
+     * Flushes the current command list first if it already holds a
+     * present semaphore for another swap chain.
+     * \param [in] present Binary present semaphore to signal
+     */
+    void synchronizeWsiPresent(VkSemaphore present) {
+      if (m_cmd->hasWsiPresentSemaphore())
+        flushCommandList(nullptr, 0u);
+
+      m_cmd->setWsiPresentSemaphore(present);
+    }
+
+    /**
+     * \brief Temporarily backs a back buffer with an acquired WSI swap image
+     *
+     * Swaps backing storage of \c backBuffer to \c swapImage, marks its
+     * tracked layout as \c VK_IMAGE_LAYOUT_UNDEFINED so initial passes can
+     * discard prior contents, and attaches \c acquire to the active command list.
+     * \param [in] backBuffer Client back buffer image
+     * \param [in] swapImage Acquired WSI swapchain image
+     * \param [in] acquire WSI acquire semaphore
+     * \param [out] prevLayout Layout of \c backBuffer's private storage
+     * \returns Previous private backing storage of \c backBuffer
+     */
+    Rc<DxvkResourceAllocation> attachDirectSwapchainImage(
+      const Rc<DxvkImage>&            backBuffer,
+      const Rc<DxvkImage>&            swapImage,
+            VkSemaphore               acquire,
+            VkImageLayout&            prevLayout);
+
+    /**
+     * \brief Transitions directly-rendered swapchain image for presentation
+     *
+     * Ends active rendering, transitions the swapchain image to
+     * \c VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, restores private storage to
+     * \c backBuffer, and attaches \c present to the active command list.
+     * \param [in] backBuffer Client back buffer image
+     * \param [in] swapImage Acquired WSI swapchain image
+     * \param [in] privateStorage Original private storage to restore
+     * \param [in] privateLayout Tracked layout of \c privateStorage
+     * \param [in] present WSI present semaphore
+     */
+    void presentDirectSwapchainImage(
+      const Rc<DxvkImage>&            backBuffer,
+      const Rc<DxvkImage>&            swapImage,
+            Rc<DxvkResourceAllocation>&& privateStorage,
+            VkImageLayout             privateLayout,
+            VkSemaphore               present);
+
+    /**
+     * \brief Detaches a WSI swapchain image from a back buffer
+     *
+     * Optionally copies rendered contents back into \c privateStorage
+     * before restoring \c privateStorage onto \c backBuffer.
+     * \param [in] backBuffer Client back buffer image
+     * \param [in] swapImage Acquired WSI swapchain image
+     * \param [in] privateStorage Original private storage to restore
+     * \param [in] privateLayout Tracked layout of \c privateStorage
+     * \param [in] copyToPrivate Whether to preserve contents in \c privateStorage
+     */
+    void detachDirectSwapchainImage(
+      const Rc<DxvkImage>&            backBuffer,
+      const Rc<DxvkImage>&            swapImage,
+            Rc<DxvkResourceAllocation>&& privateStorage,
+            VkImageLayout             privateLayout,
+            bool                      copyToPrivate);
 
     /**
      * \brief Begins external rendering
@@ -1925,6 +2011,17 @@ namespace dxvk {
 
     void trackNonDefaultImageLayout(
             DxvkImage&                image);
+
+    void eraseNonDefaultImageLayout(
+      const DxvkImage&                image);
+
+    force_inline void prepareDirectPresentWrite(
+            DxvkImage&                image,
+            bool                      isRenderPass,
+            bool                      isFullWrite) {
+      if (unlikely(image.hasDirectPresentTarget()))
+        image.getDirectPresentTarget()->prepareWrite(*this, image, isRenderPass, isFullWrite);
+    }
 
     bool overlapsRenderTarget(
             DxvkImage&                image,

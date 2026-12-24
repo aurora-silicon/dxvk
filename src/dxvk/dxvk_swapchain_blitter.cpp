@@ -238,6 +238,15 @@ namespace dxvk {
   }
 
 
+  bool DxvkSwapchainBlitter::hasEffects() {
+    std::unique_lock lock(m_mutex);
+    return m_gammaBuffer != nullptr
+        || m_gammaView != nullptr
+        || m_cursorBuffer != nullptr
+        || m_cursorView != nullptr;
+  }
+
+
   void DxvkSwapchainBlitter::performDraw(
     const Rc<DxvkCommandList>&ctx,
     const Rc<DxvkImageView>&  dstView,
