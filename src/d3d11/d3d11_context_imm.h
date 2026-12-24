@@ -13,6 +13,14 @@ namespace dxvk {
   class D3D11Buffer;
   class D3D11CommonTexture;
 
+  struct D3D11PresentFlushInfo {
+    Rc<sync::CallbackFence> submissionFence;
+    uint64_t                submissionId  = 0u;
+    Rc<sync::Fence>         stagingFence;
+    uint64_t                stagingMemory = 0u;
+    std::string             flushReason;
+  };
+
   class D3D11ImmediateContext : public D3D11CommonContext<D3D11ImmediateContext> {
     friend class D3D11CommonContext<D3D11ImmediateContext>;
     friend class D3D11SwapChain;
@@ -93,6 +101,11 @@ namespace dxvk {
             GpuFlushType                FlushType,
             HANDLE                      hEvent,
             BOOL                        Synchronize);
+
+    D3D11PresentFlushInfo BeginPresentFlush();
+
+    void EndPresentFlush(
+            uint64_t                    SubmissionId);
 
     D3D10Multithread& GetMultithread() {
         return m_multithread;

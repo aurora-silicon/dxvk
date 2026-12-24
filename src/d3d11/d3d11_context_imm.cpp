@@ -1201,6 +1201,39 @@ namespace dxvk {
   }
 
 
+  D3D11PresentFlushInfo D3D11ImmediateContext::BeginPresentFlush() {
+    m_hasPendingUnresolvedPass = false;
+
+    if (m_submissionId >= MaxNumQueuedCommandBuffers)
+      m_device->waitForSubmission(m_submissionId - MaxNumQueuedCommandBuffers);
+
+    ApplyDirtyNullBindings();
+
+    D3D11PresentFlushInfo info;
+    info.submissionFence = m_submissionFence;
+    info.submissionId    = ++m_submissionId;
+    info.stagingFence    = m_stagingBufferFence;
+    info.stagingMemory   = GetStagingMemoryStatistics().allocatedTotal;
+    info.flushReason     = std::exchange(m_flushReason, std::string());
+    return info;
+  }
+
+
+  void D3D11ImmediateContext::EndPresentFlush(uint64_t SubmissionId) {
+    FlushCsChunk();
+
+    m_flushSeqNum = m_csSeqNum;
+    m_flushTracker.notifyFlush(m_flushSeqNum, SubmissionId);
+
+    ResetStagingBuffer();
+
+    m_discardMemoryOnFlush = m_discardMemoryCounter;
+    m_estimatedCost = 0u;
+
+    m_parent->NotifyContextFlush();
+  }
+
+
   void D3D11ImmediateContext::ThrottleAllocation() {
     DxvkStagingBufferStats stats = GetStagingMemoryStatistics();
 

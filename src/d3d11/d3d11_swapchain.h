@@ -12,6 +12,7 @@ namespace dxvk {
   
   class D3D11Device;
   class D3D11DXGIDevice;
+  class D3D11DirectPresentState;
 
   class D3D11SwapChain : public ComObject<IDXGIVkSwapChain3> {
     constexpr static uint32_t DefaultFrameLatency = 1;
@@ -137,6 +138,7 @@ namespace dxvk {
     Rc<hud::Hud>              m_hud;
 
     Rc<DxvkSwapchainBlitter>  m_blitter;
+    Rc<D3D11DirectPresentState> m_directPresent;
 
     small_vector<Com<D3D11Texture2D, false>, 4> m_backBuffers;
 
@@ -174,6 +176,12 @@ namespace dxvk {
     void CreateBackBuffers();
 
     void CreateBlitter();
+
+    bool SupportsDirectPresent() const;
+
+    void SetupDirectPresent();
+
+    void AbortDirectPresent();
 
     void DestroyFrameLatencyEvent();
 
