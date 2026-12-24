@@ -103,19 +103,31 @@ namespace dxvk {
     // If we're likely going to spin on the asynchronous object,
     // flush the context so that we're keeping the GPU busy.
     if (hr == S_FALSE) {
-      // Don't mark the event query as stalling if the app does
-      // not intend to spin on it. This reduces flushes on End.
-      if (!(GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH))
-        query->NotifyStall();
+      const bool doNotFlush = (GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) != 0;
 
-      // Ignore the DONOTFLUSH flag here as some games will spin
-      // on queries without ever flushing the context otherwise.
       D3D10DeviceLock lock = LockContext();
 
-      if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
-        m_flushReason = "Query read-back";
+      // Don't mark the event query as stalling if the app does
+      // not intend to spin on it. This reduces flushes on End.
+      if (!doNotFlush)
+        query->NotifyStall();
 
-      ConsiderFlush(GpuFlushType::ImplicitSynchronization);
+      const uint64_t querySubmission = query->GetQuerySubmission();
+      const uint32_t pendingPolls    = query->IncrementPendingPolls();
+
+      if (D3D11Query::ShouldFlushOnPending(
+            querySubmission,
+            m_submissionId,
+            m_submissionFence->value(),
+            pendingPolls,
+            doNotFlush,
+            query->TrackStalls(),
+            m_device->perfHints().preferRenderPassOps)) {
+        if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
+          m_flushReason = "Query read-back";
+
+        ConsiderFlush(GpuFlushType::ImplicitSynchronization);
+      }
     }
     
     return hr;
@@ -148,8 +160,11 @@ namespace dxvk {
     
     auto query = static_cast<D3D11Query*>(pAsync);
 
+    uint64_t querySubmission = m_submissionId + 1;
+    query->SetQuerySubmission(querySubmission);
+
     if (query->IsEvent()) {
-      m_eventSubmission = m_submissionId + 1;
+      m_eventSubmission = querySubmission;
       query->TrackEndSubmission(m_eventSubmission);
     }
 
@@ -283,6 +298,9 @@ namespace dxvk {
       ConsiderFlush(flushType);
       return csSeqNum;
     });
+
+    commandList->TrackQuerySubmissions(
+      GetPendingCsChunks() ? m_submissionId + 1 : m_submissionId);
 
     // Restore the immediate context's state
     if (RestoreContextState)
