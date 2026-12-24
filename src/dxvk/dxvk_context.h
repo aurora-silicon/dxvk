@@ -1359,8 +1359,11 @@ namespace dxvk {
 
     DxvkGlobalPipelineBarrier m_renderPassBarrierSrc = { };
     DxvkGlobalPipelineBarrier m_renderPassBarrierDst = { };
+    VkPipelineStageFlags2     m_renderPassPreRasterWriteStages = 0u;
+    VkPipelineStageFlags2     m_deferredPreRasterWarSrcStages = 0u;
 
     std::vector<DxvkDeferredClear> m_deferredClears;
+    small_vector<Rc<DxvkImage>, 8u> m_deferredDiscards;
     std::array<DxvkDeferredResolve, MaxNumRenderTargets + 1u> m_deferredResolves = { };
 
     struct {
@@ -1650,6 +1653,15 @@ namespace dxvk {
 
     void flushClears(
             bool                      useRenderPass);
+
+    void flushDeferredImageDiscards(
+            bool                      useRenderPass);
+
+    void eraseDeferredImageDiscard(
+      const DxvkImage&                image);
+
+    bool hasShaderAccessToUnboundClears(
+      const DxvkPipelineBindings*     layout) const;
 
     void flushRenderPassDiscards();
 
@@ -2106,6 +2118,11 @@ namespace dxvk {
 
     void flushBarriers();
 
+    void flushComputeBarriers(
+            VkPipelineStageFlags2     dstStages);
+
+    void flushPreRasterWarBarriers();
+
     bool resourceHasAccess(
             DxvkBuffer&               buffer,
             VkDeviceSize              offset,
@@ -2261,6 +2278,10 @@ namespace dxvk {
 
       DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
         ? DxvkAccess::Write : DxvkAccess::Read;
+
+      if (IsWritable && access == DxvkAccess::Write && unlikely(!m_deferredDiscards.empty()))
+        eraseDeferredImageDiscard(*view.image());
+
       m_cmd->track(view.image(), access);
     }
 

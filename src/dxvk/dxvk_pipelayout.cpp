@@ -859,6 +859,7 @@ namespace dxvk {
         if (binding.getDescriptorType() != VK_DESCRIPTOR_TYPE_SAMPLER) {
           if (binding.getAccess() & vk::AccessWriteMask) {
             appendDescriptors(m_readWriteResources, binding, srcMapping);
+            m_writeStageMask |= binding.getStageMask();
 
             if (binding.getAccessOp() == DxvkAccessOp::None)
               m_hazardousStageMask |= binding.getStageMask();

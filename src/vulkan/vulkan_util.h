@@ -46,6 +46,28 @@ namespace dxvk::vk {
     | VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT
     | VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
 
+  constexpr static VkAccessFlags2 AccessReadMask2
+    = VkAccessFlags2(AccessReadMask)
+    | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+
+  constexpr static VkAccessFlags2 AccessWriteMask2
+    = VkAccessFlags2(AccessWriteMask)
+    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+  constexpr static VkAccessFlags2 AccessDeviceMask2
+    = AccessWriteMask2 | AccessReadMask2;
+
+  constexpr static VkPipelineStageFlags2 StagePreRasterShaderMask
+    = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT
+    | VK_PIPELINE_STAGE_2_TESSELLATION_CONTROL_SHADER_BIT
+    | VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT
+    | VK_PIPELINE_STAGE_2_GEOMETRY_SHADER_BIT;
+
+  constexpr static VkPipelineStageFlags2 StagePreRasterWriteMask
+    = StagePreRasterShaderMask
+    | VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+
   constexpr static VkPipelineStageFlags StageDeviceMask
     = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
     | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT
@@ -64,6 +86,115 @@ namespace dxvk::vk {
     | VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT
     | VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
     | VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
+
+  /**
+   * \brief Narrows destination stages for write-after-read barriers
+   *
+   * Execution dependencies for WAR hazards only need to synchronize
+   * stages capable of writing the resource, avoiding false stalls
+   * against read-only stages such as vertex input or sampled shaders.
+   */
+  inline VkPipelineStageFlags2 getWriteStages(
+          VkPipelineStageFlags2     stages,
+          VkAccessFlags2            access) {
+    stages &= VkPipelineStageFlags2(StageDeviceMask);
+
+    if ((stages & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
+     || (access & VK_ACCESS_2_MEMORY_WRITE_BIT))
+      return stages;
+
+    VkPipelineStageFlags2 writeStages = 0u;
+
+    if (access & (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) {
+      writeStages |= StagePreRasterShaderMask
+                  |  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+                  |  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    }
+
+    if (access & VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)
+      writeStages |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    if (access & VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT) {
+      writeStages |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                  |  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+    }
+
+    if (access & VK_ACCESS_2_TRANSFER_WRITE_BIT)
+      writeStages |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+
+    if (access & (VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT
+                | VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT))
+      writeStages |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+
+    return stages & writeStages;
+  }
+
+  /**
+   * \brief Filters an access mask to bits valid for the given pipeline stages
+   *
+   * Ensures Synchronization2 barriers never carry access bits unsupported
+   * by their narrowed stage mask (VUID-VkMemoryBarrier2-dstAccessMask-03900).
+   */
+  inline VkAccessFlags2 filterAccessForStages(
+          VkPipelineStageFlags2     stages,
+          VkAccessFlags2            access) {
+    if (!stages || !access)
+      return 0u;
+
+    if (stages & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+      return access;
+
+    VkAccessFlags2 allowed = 0u;
+
+    if (stages & ~(VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT))
+      allowed |= VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+    constexpr VkPipelineStageFlags2 ShaderStages
+      = StagePreRasterShaderMask
+      | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+      | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
+      | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+
+    if (stages & ShaderStages) {
+      allowed |= VK_ACCESS_2_UNIFORM_READ_BIT
+              |  VK_ACCESS_2_SHADER_READ_BIT
+              |  VK_ACCESS_2_SHADER_WRITE_BIT
+              |  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+              |  VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+              |  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    }
+
+    if (stages & (VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
+      allowed |= VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT;
+
+    if (stages & (VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
+      allowed |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+
+    if (stages & (VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
+      allowed |= VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+
+    if (stages & (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
+      allowed |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+    if (stages & (VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+                | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
+      allowed |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+    if (stages & VK_PIPELINE_STAGE_2_TRANSFER_BIT)
+      allowed |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
+    if (stages & (VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)) {
+      allowed |= VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT
+              |  VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT
+              |  VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT;
+    }
+
+    if (stages & VK_PIPELINE_STAGE_2_HOST_BIT)
+      allowed |= VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT;
+
+    return access & allowed;
+  }
 
   inline VkImageSubresourceRange makeSubresourceRange(
     const VkImageSubresourceLayers& layers) {

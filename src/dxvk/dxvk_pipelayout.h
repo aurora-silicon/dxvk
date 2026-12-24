@@ -2017,6 +2017,14 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries shader stages with writable resource bindings
+     * \returns Shader stages that write to storage resources
+     */
+    VkShaderStageFlags getWriteStageMask() const {
+      return m_writeStageMask;
+    }
+
+    /**
      * \brief Queries global resource barrier
      *
      * Can be used to determine whether the pipeline
@@ -2063,6 +2071,7 @@ namespace dxvk {
 
     VkShaderStageFlags        m_nonemptyStageMask = 0u;
     VkShaderStageFlags        m_hazardousStageMask = 0u;
+    VkShaderStageFlags        m_writeStageMask = 0u;
 
     DxvkGlobalPipelineBarrier m_barrier = { };
     uint32_t                  m_descriptorCount = 0u;
