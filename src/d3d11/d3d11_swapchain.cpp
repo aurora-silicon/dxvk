@@ -344,7 +344,7 @@ namespace dxvk {
         barrier.srcStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
         barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
         barrier.dstStageMask  = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 
         VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
         depInfo.memoryBarrierCount = 1u;
@@ -1342,11 +1342,11 @@ namespace dxvk {
       imageInfo.stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                        | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT
                        | VK_PIPELINE_STAGE_TRANSFER_BIT;
-      imageInfo.access = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
-                       | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                       | VK_ACCESS_SHADER_READ_BIT
-                       | VK_ACCESS_TRANSFER_READ_BIT
-                       | VK_ACCESS_TRANSFER_WRITE_BIT;
+      imageInfo.access = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                       | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                       | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                       | VK_ACCESS_2_TRANSFER_READ_BIT
+                       | VK_ACCESS_2_TRANSFER_WRITE_BIT;
       imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       imageInfo.debugName = "Composition";
 
@@ -1635,7 +1635,7 @@ namespace dxvk {
 
   void D3D11SwapChain::CreateCompositionShaders() {
     const std::array<DxvkBindingInfo, 1> fsBindings = {{
-      { 0u, 0u, 0u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_ACCESS_SHADER_READ_BIT },
+      { 0u, 0u, 0u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT },
     }};
 
     DxvkSpirvShaderCreateInfo vsInfo = { };

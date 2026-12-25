@@ -92,7 +92,7 @@ namespace dxvk {
     VkPipelineStageFlags stages = 0u;
     
     /// Allowed access pattern
-    VkAccessFlags access = 0u;
+    VkAccessFlags2 access = 0u;
     
     /// Image tiling mode
     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -140,7 +140,7 @@ namespace dxvk {
     // Stage flags to add to the image
     VkPipelineStageFlags stages = 0u;
     // Access flags to add to the image
-    VkAccessFlags access = 0u;
+    VkAccessFlags2 access = 0u;
     // New image layout. If undefined, the
     // default layout will not be changed.
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -163,7 +163,7 @@ namespace dxvk {
   struct DxvkImageViewImageProperties {
     VkImageLayout         layout  = VK_IMAGE_LAYOUT_UNDEFINED;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_FLAG_BITS_MAX_ENUM;
-    VkAccessFlags         access  = 0u;
+    VkAccessFlags2        access  = 0u;
   };
 
 
@@ -1044,7 +1044,10 @@ namespace dxvk {
 
 
   inline bool DxvkImageView::hasGfxStores() const {
-    return (m_properties.access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
+    return (m_properties.access & (VK_ACCESS_2_SHADER_WRITE_BIT
+                                 | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT
+                                 | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                                 | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT))
         && (m_image->hasGfxStores());
   }
 

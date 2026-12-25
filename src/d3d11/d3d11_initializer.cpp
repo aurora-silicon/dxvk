@@ -405,8 +405,9 @@ namespace dxvk {
     info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
                 | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                 | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    info.access = VK_ACCESS_TRANSFER_READ_BIT
-                | VK_ACCESS_SHADER_READ_BIT;
+    info.access = VK_ACCESS_2_TRANSFER_READ_BIT
+                | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     info.debugName = "Staging buffer";
 
     return DxvkBufferSlice(m_device->createBuffer(info,

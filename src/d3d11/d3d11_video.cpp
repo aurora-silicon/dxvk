@@ -236,7 +236,7 @@ namespace dxvk {
 
       if (viewInfo.usage & VK_IMAGE_USAGE_SAMPLED_BIT) {
         imageInfo.stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        imageInfo.access |= VK_ACCESS_SHADER_READ_BIT;
+        imageInfo.access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 
         if (imageInfo.layout != VK_IMAGE_LAYOUT_GENERAL)
           imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1465,7 +1465,7 @@ namespace dxvk {
       DxvkImageUsageInfo usage = { };
       usage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
       usage.stages = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-      usage.access = VK_ACCESS_SHADER_READ_BIT;
+      usage.access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
 
       if (!ctx->ensureImageCompatibility(cImage, usage)) {
         Logger::err("D3D11: Failed to relocate video input view");
@@ -1602,9 +1602,9 @@ namespace dxvk {
 
   void D3D11VideoContext::CreateShaders() {
     const std::array<DxvkBindingInfo, 3> fsBindings = {{
-      { 0u, 0u, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_IMAGE_VIEW_TYPE_MAX_ENUM, VK_ACCESS_UNIFORM_READ_BIT, DxvkDescriptorFlag::UniformBuffer },
-      { 0u, 1u, 1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_IMAGE_VIEW_TYPE_2D,       VK_ACCESS_SHADER_READ_BIT },
-      { 0u, 2u, 2u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_IMAGE_VIEW_TYPE_2D,       VK_ACCESS_SHADER_READ_BIT },
+      { 0u, 0u, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1u, VK_IMAGE_VIEW_TYPE_MAX_ENUM, VK_ACCESS_2_UNIFORM_READ_BIT, DxvkDescriptorFlag::UniformBuffer },
+      { 0u, 1u, 1u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_IMAGE_VIEW_TYPE_2D,       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT },
+      { 0u, 2u, 2u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  1u, VK_IMAGE_VIEW_TYPE_2D,       VK_ACCESS_2_SHADER_SAMPLED_READ_BIT },
     }};
 
     DxvkSpirvShaderCreateInfo vsInfo = { };

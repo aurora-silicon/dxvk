@@ -204,9 +204,9 @@ namespace dxvk {
                       | VK_IMAGE_USAGE_SAMPLED_BIT;
       imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
                        | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-      imageInfo.access = VK_ACCESS_TRANSFER_WRITE_BIT
-                       | VK_ACCESS_TRANSFER_READ_BIT
-                       | VK_ACCESS_SHADER_READ_BIT;
+      imageInfo.access = VK_ACCESS_2_TRANSFER_WRITE_BIT
+                       | VK_ACCESS_2_TRANSFER_READ_BIT
+                       | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
       imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       imageInfo.colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
@@ -442,7 +442,7 @@ namespace dxvk {
     barrier.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     barrier.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-    barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    barrier.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     barrier.oldLayout = m_hudRtv->getLayout();
     barrier.newLayout = m_hudImage->info().layout;
 
@@ -470,9 +470,9 @@ namespace dxvk {
                             | VK_IMAGE_USAGE_SAMPLED_BIT;
     imageInfo.stages        = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
                             | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    imageInfo.access        = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-                            | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT
-                            | VK_ACCESS_SHADER_READ_BIT;
+    imageInfo.access        = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT
+                            | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT
+                            | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     imageInfo.tiling        = VK_IMAGE_TILING_OPTIMAL;
     imageInfo.layout        = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -583,7 +583,7 @@ namespace dxvk {
       imageInfo.mipLevels = 1u;
       imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
       imageInfo.stages = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-      imageInfo.access = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+      imageInfo.access = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
       imageInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
       imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;

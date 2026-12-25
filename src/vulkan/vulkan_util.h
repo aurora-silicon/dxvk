@@ -196,6 +196,58 @@ namespace dxvk::vk {
     return access & allowed;
   }
 
+  /**
+   * \brief Expands legacy shader access bits to their Synchronization2 equivalents
+   *
+   * Per Vulkan Synchronization2, SHADER_READ_BIT is a superset of
+   * UNIFORM_READ_BIT, SHADER_SAMPLED_READ_BIT, and SHADER_STORAGE_READ_BIT,
+   * and SHADER_WRITE_BIT is a superset of SHADER_STORAGE_WRITE_BIT.
+   */
+  inline VkAccessFlags2 expandShaderAccessMask(VkAccessFlags2 access) {
+    if (access & VK_ACCESS_2_SHADER_READ_BIT) {
+      access |= VK_ACCESS_2_UNIFORM_READ_BIT
+             |  VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+             |  VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    }
+
+    if (access & VK_ACCESS_2_SHADER_WRITE_BIT)
+      access |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+
+    return access;
+  }
+
+  /**
+   * \brief Checks whether a resource's declared access mask covers a request
+   *
+   * Handles mixed legacy (SHADER_READ_BIT / SHADER_WRITE_BIT) and
+   * Synchronization2 (SHADER_SAMPLED_READ_BIT / SHADER_STORAGE_READ_BIT /
+   * SHADER_STORAGE_WRITE_BIT) masks without spurious global memory barriers.
+   */
+  inline bool accessMaskCovers(
+          VkAccessFlags2            supported,
+          VkAccessFlags2            requested) {
+    VkAccessFlags2 expandedSupported = expandShaderAccessMask(supported);
+    VkAccessFlags2 missing = requested & ~expandedSupported;
+
+    if (!missing)
+      return true;
+
+    constexpr VkAccessFlags2 SpecificShaderReadMask
+      = VK_ACCESS_2_UNIFORM_READ_BIT
+      | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+      | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+
+    if ((missing & VK_ACCESS_2_SHADER_READ_BIT)
+     && ((expandedSupported & SpecificShaderReadMask) == SpecificShaderReadMask))
+      missing &= ~VK_ACCESS_2_SHADER_READ_BIT;
+
+    if ((missing & VK_ACCESS_2_SHADER_WRITE_BIT)
+     && (expandedSupported & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT))
+      missing &= ~VK_ACCESS_2_SHADER_WRITE_BIT;
+
+    return missing == 0u;
+  }
+
   inline VkImageSubresourceRange makeSubresourceRange(
     const VkImageSubresourceLayers& layers) {
     VkImageSubresourceRange range;

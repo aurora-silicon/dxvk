@@ -96,7 +96,7 @@ namespace dxvk {
     if (m_desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
       imageInfo.usage  |= VK_IMAGE_USAGE_SAMPLED_BIT;
       imageInfo.stages |= pDevice->GetEnabledShaderStages();
-      imageInfo.access |= VK_ACCESS_SHADER_READ_BIT;
+      imageInfo.access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     }
     
     if (m_desc.BindFlags & D3D11_BIND_RENDER_TARGET) {
@@ -117,8 +117,8 @@ namespace dxvk {
     if (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
       imageInfo.usage  |= VK_IMAGE_USAGE_STORAGE_BIT;
       imageInfo.stages |= pDevice->GetEnabledShaderStages();
-      imageInfo.access |= VK_ACCESS_SHADER_READ_BIT
-                       |  VK_ACCESS_SHADER_WRITE_BIT;
+      imageInfo.access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                       |  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
 
       // UAVs are not supported for sRGB formats on most drivers,
       // but we can still create linear views for the image
@@ -139,7 +139,7 @@ namespace dxvk {
     if (imageInfo.sampleCount != VK_SAMPLE_COUNT_1_BIT && isColorFormat) {
       imageInfo.usage  |= VK_IMAGE_USAGE_SAMPLED_BIT;
       imageInfo.stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-      imageInfo.access |= VK_ACCESS_SHADER_READ_BIT;
+      imageInfo.access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     }
     
     if (m_desc.MiscFlags & D3D11_RESOURCE_MISC_TEXTURECUBE)
@@ -159,7 +159,7 @@ namespace dxvk {
     if (DxgiUsage & DXGI_USAGE_BACK_BUFFER) {
       imageInfo.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
       imageInfo.stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-      imageInfo.access |= VK_ACCESS_SHADER_READ_BIT;
+      imageInfo.access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       imageInfo.shared = VK_TRUE;
     }
 
@@ -853,10 +853,11 @@ namespace dxvk {
     info.stages = VK_PIPELINE_STAGE_TRANSFER_BIT
                 | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                 | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    info.access = VK_ACCESS_TRANSFER_READ_BIT
-                | VK_ACCESS_TRANSFER_WRITE_BIT
-                | VK_ACCESS_SHADER_READ_BIT
-                | VK_ACCESS_SHADER_WRITE_BIT;
+    info.access = VK_ACCESS_2_TRANSFER_READ_BIT
+                | VK_ACCESS_2_TRANSFER_WRITE_BIT
+                | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     info.debugName = "Image buffer";
 
     // We may read mapped buffers even if it is

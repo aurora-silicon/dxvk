@@ -874,10 +874,10 @@ namespace dxvk {
      * \param [in] dstAccess Destination access
      */
     void emitGraphicsBarrier(
-            VkPipelineStageFlags      srcStages,
-            VkAccessFlags             srcAccess,
-            VkPipelineStageFlags      dstStages,
-            VkAccessFlags             dstAccess);
+            VkPipelineStageFlags2     srcStages,
+            VkAccessFlags2            srcAccess,
+            VkPipelineStageFlags2     dstStages,
+            VkAccessFlags2            dstAccess);
 
     /**
      * \brief Acquires an external used resource
@@ -1746,8 +1746,21 @@ namespace dxvk {
     void eraseDeferredImageDiscard(
       const DxvkImage&                image);
 
+    bool isImageAccessedByPipeline(
+      const DxvkImage&                image,
+      const VkImageSubresourceRange&  subresources,
+      const DxvkPipelineBindings*     layout) const;
+
     bool hasShaderAccessToUnboundClears(
       const DxvkPipelineBindings*     layout) const;
+
+    bool flushDeferredClearsForPipeline(
+      const DxvkPipelineBindings*     layout);
+
+    void flushStaleDeferredClears();
+
+    void eraseDeferredImageDiscardsForPipeline(
+      const DxvkPipelineBindings*     layout);
 
     void flushRenderPassDiscards();
 
@@ -1888,19 +1901,19 @@ namespace dxvk {
     template<VkPipelineBindPoint BindPoint>
     bool checkBufferBarrier(
       const DxvkBufferSlice&          bufferSlice,
-            VkAccessFlags             access,
+            VkAccessFlags2            access,
             DxvkAccessOp              accessOp);
 
     template<VkPipelineBindPoint BindPoint>
     bool checkBufferViewBarrier(
       const Rc<DxvkBufferView>&       bufferView,
-            VkAccessFlags             access,
+            VkAccessFlags2            access,
             DxvkAccessOp              accessOp);
 
     template<VkPipelineBindPoint BindPoint>
     bool checkImageViewBarrier(
       const Rc<DxvkImageView>&        imageView,
-            VkAccessFlags             access,
+            VkAccessFlags2            access,
             DxvkAccessOp              accessOp);
 
     template<VkPipelineBindPoint BindPoint>
@@ -1943,9 +1956,9 @@ namespace dxvk {
 
     void emitMemoryBarrier(
             VkPipelineStageFlags      srcStages,
-            VkAccessFlags             srcAccess,
+            VkAccessFlags2            srcAccess,
             VkPipelineStageFlags      dstStages,
-            VkAccessFlags             dstAccess);
+            VkAccessFlags2            dstAccess);
 
     void trackDrawBuffer();
 
@@ -2279,12 +2292,12 @@ namespace dxvk {
     template<VkPipelineBindPoint BindPoint, typename Pred>
     bool checkResourceBarrier(
       const Pred&                     pred,
-            VkAccessFlags             access) {
+            VkAccessFlags2            access) {
       // If we're only reading the resource, only pending
       // writes matter for synchronization purposes.
       bool hasPendingWrite = pred(DxvkAccess::Write);
 
-      if (!(access & vk::AccessWriteMask))
+      if (!(access & vk::AccessWriteMask2))
         return hasPendingWrite;
 
       if (hasPendingWrite) {
@@ -2301,7 +2314,7 @@ namespace dxvk {
           return false;
 
         // Otherwise, check if there is a read-after-write hazard.
-        if (access & vk::AccessReadMask)
+        if (access & vk::AccessReadMask2)
           return true;
       }
 
@@ -2359,7 +2372,7 @@ namespace dxvk {
           util::pipelineStages(binding.getStageMask()), binding.getAccess(), accessOp);
       }
 
-      DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
+      DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask2)
         ? DxvkAccess::Write : DxvkAccess::Read;
       m_cmd->track(view.buffer(), access);
     }
@@ -2373,7 +2386,7 @@ namespace dxvk {
           util::pipelineStages(binding.getStageMask()), binding.getAccess(), accessOp);
       }
 
-      DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask)
+      DxvkAccess access = IsWritable && (binding.getAccess() & vk::AccessWriteMask2)
         ? DxvkAccess::Write : DxvkAccess::Read;
 
       if (IsWritable && access == DxvkAccess::Write && unlikely(!m_deferredDiscards.empty()))

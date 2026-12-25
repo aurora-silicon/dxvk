@@ -1061,7 +1061,7 @@ namespace dxvk {
                        |  VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
     }
 
-    if (m_barrier.access & VK_ACCESS_SHADER_WRITE_BIT) {
+    if (m_barrier.access & (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) {
       m_flags.set(DxvkGraphicsPipelineFlag::HasStorageDescriptors);
 
       constexpr VkShaderStageFlags PreRasterStages

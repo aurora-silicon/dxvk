@@ -857,7 +857,7 @@ namespace dxvk {
 
       if (binding.getDescriptorCount()) {
         if (binding.getDescriptorType() != VK_DESCRIPTOR_TYPE_SAMPLER) {
-          if (binding.getAccess() & vk::AccessWriteMask) {
+          if (binding.getAccess() & vk::AccessWriteMask2) {
             appendDescriptors(m_readWriteResources, binding, srcMapping);
             m_writeStageMask |= binding.getStageMask();
 
@@ -865,7 +865,7 @@ namespace dxvk {
               m_hazardousStageMask |= binding.getStageMask();
           }
 
-          if (!(binding.getAccess() & vk::AccessWriteMask)) {
+          if (!(binding.getAccess() & vk::AccessWriteMask2)) {
             for (auto stageIndex : bit::BitMask(uint32_t(binding.getStageMask())))
               appendDescriptors(m_readOnlyResources[stageIndex], binding, srcMapping);
           }
