@@ -124,6 +124,14 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether the active command list has pending GPU execution work
+     * \returns \c true if prior execution commands have been recorded
+     */
+    bool hasPendingExecCommands() const {
+      return m_cmd && m_cmd->hasPendingExecCommands();
+    }
+
+    /**
      * \brief Temporarily backs a back buffer with an acquired WSI swap image
      *
      * Swaps backing storage of \c backBuffer to \c swapImage, marks its

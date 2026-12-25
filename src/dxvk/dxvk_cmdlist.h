@@ -534,6 +534,17 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether GPU execution commands have been recorded
+     *
+     * Returns true if the active execution command buffer, a sparse bind,
+     * or any prior split submission in this command list has recorded work.
+     * \returns \c true if pending execution commands exist
+     */
+    bool hasPendingExecCommands() const {
+      return m_cmd.execCommands || m_cmd.sparseBind || !m_cmdSubmissions.empty();
+    }
+
+    /**
      * \brief Sets flag to stall transfer queue
      *
      * If set, the current submission will submit a semaphore
