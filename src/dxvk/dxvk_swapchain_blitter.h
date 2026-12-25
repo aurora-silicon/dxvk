@@ -136,7 +136,8 @@ namespace dxvk {
       const Rc<DxvkImageView>&  dstView,
             VkRect2D            dstRect,
       const Rc<DxvkImageView>&  srcView,
-            VkRect2D            srcRect);
+            VkRect2D            srcRect,
+            VkPipelineStageFlags2 dstSrcStageMask = VK_PIPELINE_STAGE_2_NONE);
 
     /**
      * \brief Sets gamma ramp
@@ -174,6 +175,12 @@ namespace dxvk {
      */
     void setCursorPos(
             VkRect2D            rect);
+
+    /**
+     * \brief Checks whether gamma ramp or cursor compositing is active
+     * \returns \c true if a gamma ramp or software cursor needs to be applied
+     */
+    bool hasEffects();
 
   private:
 

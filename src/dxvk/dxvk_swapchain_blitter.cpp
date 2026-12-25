@@ -36,7 +36,8 @@ namespace dxvk {
     const Rc<DxvkImageView>&  dstView,
           VkRect2D            dstRect,
     const Rc<DxvkImageView>&  srcView,
-          VkRect2D            srcRect) {
+          VkRect2D            srcRect,
+          VkPipelineStageFlags2 dstSrcStageMask) {
     std::unique_lock lock(m_mutex);
 
     // Fix up default present areas if necessary
@@ -71,6 +72,8 @@ namespace dxvk {
     VkImageLayout renderLayout = dstView->getLayout();
 
     VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
+    barrier.srcStageMask = dstSrcStageMask;
+    barrier.srcAccessMask = dstSrcStageMask ? VK_ACCESS_2_MEMORY_WRITE_BIT : VK_ACCESS_2_NONE;
     barrier.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
     barrier.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -235,6 +238,15 @@ namespace dxvk {
           VkRect2D            rect) {
     std::unique_lock lock(m_mutex);
     m_cursorRect = rect;
+  }
+
+
+  bool DxvkSwapchainBlitter::hasEffects() {
+    std::unique_lock lock(m_mutex);
+    return m_gammaBuffer != nullptr
+        || m_gammaView != nullptr
+        || m_cursorBuffer != nullptr
+        || m_cursorView != nullptr;
   }
 
 

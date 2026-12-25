@@ -200,7 +200,8 @@ namespace dxvk {
 
   bool DxvkImage::canRelocate() const {
     return !m_imageInfo.mapPtr && !m_shared && !m_stableAddress
-        && !(m_info.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT);
+        && !(m_info.flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT)
+        && !(m_directPresentTarget && m_directPresentTarget->isAttached());
   }
 
 

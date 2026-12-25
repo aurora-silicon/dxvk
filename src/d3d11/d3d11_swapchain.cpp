@@ -1,3 +1,6 @@
+#include <atomic>
+#include <utility>
+
 #include "d3d11_context_imm.h"
 #include "d3d11_device.h"
 #include "d3d11_swapchain.h"
@@ -57,6 +60,393 @@ namespace dxvk {
     return vkMetadata;
   }
 
+  static VkRect2D ComputePresentDstRect(VkExtent2D dstSize, VkExtent2D srcSize, DXGI_SCALING scaling) {
+    VkRect2D result = {};
+
+    switch (scaling) {
+      default:
+      case DXGI_SCALING_STRETCH: {
+        result.extent = dstSize;
+      } break;
+
+      case DXGI_SCALING_NONE: {
+        // TODO honour WS_EX_LAYOUTRTL
+        result.extent = srcSize;
+      } break;
+
+      case DXGI_SCALING_ASPECT_RATIO_STRETCH: {
+        if (dstSize.width * srcSize.height > srcSize.width * dstSize.height) {
+          // Destination is wider than source, offset horizontally
+          result.extent.width = (srcSize.width * dstSize.height) / srcSize.height;
+          result.extent.height = dstSize.height;
+          result.offset.x = int32_t(dstSize.width - result.extent.width) / 2;
+        } else if (dstSize.width * srcSize.height < srcSize.width * dstSize.height) {
+          // Destination is taller than source, offset vertically
+          result.extent.width = dstSize.width;
+          result.extent.height = (srcSize.height * dstSize.width) / srcSize.width;
+          result.offset.y = int32_t(dstSize.height - result.extent.height) / 2;
+        } else {
+          // Aspect ratio matches, simple stretch.
+          result.extent = dstSize;
+        }
+      } break;
+    }
+
+    return result;
+  }
+
+
+  class D3D11DirectPresentState : public DxvkDirectPresentTarget {
+    constexpr static uint32_t MaxDirectRenderPasses = 2u;
+  public:
+
+    D3D11DirectPresentState(
+      const Rc<Presenter>&            presenter,
+      const Rc<DxvkSwapchainBlitter>& blitter,
+      const Rc<hud::Hud>&             hud,
+            VkColorSpaceKHR           colorSpace,
+            DXGI_SCALING              scaling)
+    : m_presenter(presenter),
+      m_blitter(blitter),
+      m_hud(hud),
+      m_colorSpace(colorSpace),
+      m_scaling(scaling) { }
+
+    void prepareWrite(
+            DxvkContext&        ctx,
+            DxvkImage&          image,
+            bool                isRenderPass,
+            bool                isFullWrite) override {
+      if (isRenderPass)
+        m_frameRenderPasses += 1u;
+
+      if (m_attached.load(std::memory_order_relaxed))
+        return;
+
+      if (!m_armed || m_frameHasFallbackWrite || !isFullWrite || hasOverlayEffects()) {
+        m_frameHasFallbackWrite = true;
+        return;
+      }
+
+      PresenterSync sync = { };
+      Rc<DxvkImage> swapImage;
+
+      VkResult status = m_presenter->acquireNextImage(sync, swapImage);
+      m_lastAcquireStatus.store(status, std::memory_order_release);
+
+      if (status < 0 || status == VK_NOT_READY || !swapImage) {
+        m_armed = false;
+        m_frameHasFallbackWrite = true;
+        return;
+      }
+
+      if (!isImageCompatible(image, *swapImage, m_colorSpace)) {
+        m_presenter->cancelAcquire(false);
+        m_armed = false;
+        m_frameHasFallbackWrite = true;
+        return;
+      }
+
+      m_sync = sync;
+      m_swapImage = std::move(swapImage);
+      m_privateStorage = ctx.attachDirectSwapchainImage(
+        &image, m_swapImage, m_sync.acquire, m_privateLayout);
+      m_attached.store(true, std::memory_order_release);
+    }
+
+    void prepareRelocate(
+            DxvkContext&        ctx,
+            DxvkImage&          image) override {
+      if (!m_attached.load(std::memory_order_relaxed))
+        return;
+
+      ctx.detachDirectSwapchainImage(&image, m_swapImage,
+        std::move(m_privateStorage), m_privateLayout, true);
+      m_attached.store(false, std::memory_order_release);
+      m_detachedForFallback = true;
+      m_armed = false;
+      m_frameHasFallbackWrite = true;
+    }
+
+    bool isAttached() const override {
+      return m_attached.load(std::memory_order_acquire);
+    }
+
+    VkResult getLastAcquireStatus() const {
+      return m_lastAcquireStatus.load(std::memory_order_acquire);
+    }
+
+    void resetLastAcquireStatus() {
+      m_lastAcquireStatus.store(VK_SUCCESS, std::memory_order_release);
+    }
+
+    void abort(
+            DxvkContext&        ctx,
+      const Rc<DxvkImage>&      backBuffer) {
+      m_armed = false;
+      m_frameRenderPasses = 0u;
+      m_frameHasFallbackWrite = false;
+
+      bool attached = m_attached.load(std::memory_order_relaxed);
+      bool detachedFallback = std::exchange(m_detachedForFallback, false);
+
+      if (attached) {
+        if (backBuffer) {
+          ctx.detachDirectSwapchainImage(backBuffer, m_swapImage,
+            std::move(m_privateStorage), m_privateLayout, false);
+        }
+
+        m_attached.store(false, std::memory_order_release);
+      }
+
+      if (attached || detachedFallback) {
+        m_swapImage = nullptr;
+        m_privateStorage = nullptr;
+        m_sync = { };
+
+        // Submit any pending acquire semaphore wait before invalidating
+        ctx.flushCommandList(nullptr, 0u);
+        m_presenter->cancelAcquire(true);
+      }
+
+      if (backBuffer)
+        backBuffer->setDirectPresentTarget(nullptr);
+    }
+
+    void present(
+            DxvkContext&              ctx,
+      const Rc<DxvkDevice>&           device,
+      const Rc<DxvkImage>&            backBuffer,
+      const D3D11PresentFlushInfo&    flushInfo,
+            uint64_t                  frameId,
+            uint64_t                  latencyFrameId,
+            VkClearColorValue         clearColor,
+            VkRect2D                  srcRect) {
+      auto debugLabel = vk::makeLabel(0xff5959, flushInfo.flushReason.c_str());
+
+      if (m_hud)
+        m_hud->update(*m_presenter);
+
+      uint32_t framePasses = std::exchange(m_frameRenderPasses, 0u);
+      m_frameHasFallbackWrite = false;
+
+      bool attached = m_attached.load(std::memory_order_relaxed);
+      bool detachedFallback = std::exchange(m_detachedForFallback, false);
+
+      if (attached) {
+        bool canFinishDirect = !hasOverlayEffects()
+                            && isImageCompatible(*backBuffer, *m_swapImage, m_colorSpace);
+
+        if (canFinishDirect) {
+          PresenterSync sync = m_sync;
+          Rc<DxvkImage> swapImage = std::move(m_swapImage);
+          Rc<DxvkResourceAllocation> privateStorage = std::move(m_privateStorage);
+          VkImageLayout privateLayout = m_privateLayout;
+
+          m_sync = { };
+          m_attached.store(false, std::memory_order_release);
+
+          ctx.presentDirectSwapchainImage(backBuffer, swapImage,
+            std::move(privateStorage), privateLayout, sync.present);
+
+          m_armed = (framePasses <= MaxDirectRenderPasses) && !hasOverlayEffects();
+
+          ctx.endFrame();
+          ctx.signal(flushInfo.submissionFence, flushInfo.submissionId);
+          ctx.signal(flushInfo.stagingFence, flushInfo.stagingMemory);
+          ctx.flushCommandList(&debugLabel, flushInfo.submissionId);
+
+          device->presentImage(m_presenter, frameId, latencyFrameId, 0u, nullptr);
+          return;
+        }
+
+        // Overlay effects or swapchain properties changed mid-frame; preserve
+        // rendered contents in private storage and finish via the swapchain blitter.
+        ctx.detachDirectSwapchainImage(backBuffer, m_swapImage,
+          std::move(m_privateStorage), m_privateLayout, true);
+        m_attached.store(false, std::memory_order_release);
+        detachedFallback = true;
+      }
+
+      PresenterSync sync = { };
+      Rc<DxvkImage> swapImage;
+      bool acquireAlreadySubmitted = false;
+
+      if (detachedFallback) {
+        sync = m_sync;
+        swapImage = std::move(m_swapImage);
+        m_sync = { };
+        acquireAlreadySubmitted = true;
+      } else {
+        // Flush pending frame rendering before acquiring WSI image so GPU work
+        // does not stall behind FIFO acquire synchronization on fallback frames.
+        ctx.signal(flushInfo.submissionFence, flushInfo.submissionId);
+        ctx.signal(flushInfo.stagingFence, flushInfo.stagingMemory);
+        ctx.flushCommandList(&debugLabel, flushInfo.submissionId);
+
+        VkResult status = m_presenter->acquireNextImage(sync, swapImage);
+        m_lastAcquireStatus.store(status, std::memory_order_release);
+
+        if (status < 0 || status == VK_NOT_READY || !swapImage) {
+          m_armed = false;
+          m_presenter->skipPresent(frameId);
+          return;
+        }
+      }
+
+      if (backBuffer->info().colorSpace != m_colorSpace) {
+        DxvkImageUsageInfo usage = { };
+        usage.colorSpace = m_colorSpace;
+        ctx.ensureImageCompatibility(backBuffer, usage);
+      }
+
+      VkExtent2D dstSize = { swapImage->info().extent.width, swapImage->info().extent.height };
+      VkRect2D dstRect = ComputePresentDstRect(dstSize, srcRect.extent, m_scaling);
+
+      DxvkImageViewKey viewInfo = { };
+      viewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
+      viewInfo.usage      = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+      viewInfo.format     = swapImage->info().format;
+      viewInfo.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
+      viewInfo.mipIndex   = 0u;
+      viewInfo.mipCount   = 1u;
+      viewInfo.layerIndex = 0u;
+      viewInfo.layerCount = 1u;
+
+      Rc<DxvkImageView> dstView = swapImage->createView(viewInfo);
+
+      DxvkImageViewKey srcViewInfo = { };
+      srcViewInfo.viewType   = VK_IMAGE_VIEW_TYPE_2D;
+      srcViewInfo.usage      = VK_IMAGE_USAGE_SAMPLED_BIT;
+      srcViewInfo.format     = backBuffer->info().format;
+      srcViewInfo.aspects    = VK_IMAGE_ASPECT_COLOR_BIT;
+      srcViewInfo.mipIndex   = 0u;
+      srcViewInfo.mipCount   = 1u;
+      srcViewInfo.layerIndex = 0u;
+      srcViewInfo.layerCount = 1u;
+
+      Rc<DxvkImageView> srcView = backBuffer->createView(srcViewInfo);
+
+      bool rectsMatch = dstRect.offset.x == srcRect.offset.x
+                     && dstRect.offset.y == srcRect.offset.y
+                     && dstRect.extent == srcRect.extent;
+
+      m_armed = (framePasses <= MaxDirectRenderPasses)
+             && !hasOverlayEffects()
+             && isImageCompatible(*backBuffer, *swapImage, m_colorSpace)
+             && rectsMatch;
+
+      auto contextObjects = ctx.beginExternalRendering();
+
+      if (acquireAlreadySubmitted) {
+        // Ensure prior writes (including detach copy) are visible to blitter sampling
+        VkMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        barrier.srcStageMask  = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        barrier.dstStageMask  = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        barrier.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+
+        VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        depInfo.memoryBarrierCount = 1u;
+        depInfo.pMemoryBarriers    = &barrier;
+
+        contextObjects->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
+      }
+
+      m_blitter->present(contextObjects, m_hud, clearColor,
+        dstView, dstRect, srcView, srcRect,
+        acquireAlreadySubmitted
+          ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+          : VK_PIPELINE_STAGE_2_NONE);
+
+      ctx.endFrame();
+
+      if (acquireAlreadySubmitted) {
+        ctx.synchronizeWsiPresent(sync.present);
+        ctx.signal(flushInfo.submissionFence, flushInfo.submissionId);
+        ctx.signal(flushInfo.stagingFence, flushInfo.stagingMemory);
+        ctx.flushCommandList(&debugLabel, flushInfo.submissionId);
+      } else {
+        ctx.synchronizeWsi(sync);
+        ctx.flushCommandList(nullptr, 0u);
+      }
+
+      device->presentImage(m_presenter, frameId, latencyFrameId, 0u, nullptr);
+    }
+
+    static bool isImageCompatible(
+      const DxvkImage&          backBuffer,
+      const DxvkImage&          swapImage,
+            VkColorSpaceKHR     expectedColorSpace) {
+      const auto& bbInfo = backBuffer.info();
+      const auto& swInfo = swapImage.info();
+
+      if (swInfo.type != VK_IMAGE_TYPE_2D
+       || bbInfo.type != VK_IMAGE_TYPE_2D
+       || swInfo.sampleCount != VK_SAMPLE_COUNT_1_BIT
+       || bbInfo.sampleCount != VK_SAMPLE_COUNT_1_BIT
+       || swInfo.numLayers != 1u
+       || bbInfo.numLayers != 1u
+       || swInfo.mipLevels != 1u
+       || bbInfo.mipLevels != 1u
+       || swInfo.tiling != VK_IMAGE_TILING_OPTIMAL
+       || bbInfo.tiling != VK_IMAGE_TILING_OPTIMAL
+       || swInfo.extent != bbInfo.extent
+       || swInfo.colorSpace != expectedColorSpace)
+        return false;
+
+      if ((swInfo.usage & bbInfo.usage) != bbInfo.usage)
+        return false;
+
+      constexpr VkImageCreateFlags AllowedFlags =
+        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+        VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+
+      if (bbInfo.flags & ~AllowedFlags)
+        return false;
+
+      if ((swInfo.flags & bbInfo.flags) != bbInfo.flags)
+        return false;
+
+      if (!swapImage.isViewCompatible(bbInfo.format))
+        return false;
+
+      for (uint32_t i = 0u; i < bbInfo.viewFormatCount; i++) {
+        if (!swapImage.isViewCompatible(bbInfo.viewFormats[i]))
+          return false;
+      }
+
+      return true;
+    }
+
+  private:
+
+    Rc<Presenter>             m_presenter;
+    Rc<DxvkSwapchainBlitter>  m_blitter;
+    Rc<hud::Hud>              m_hud;
+    VkColorSpaceKHR           m_colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+    DXGI_SCALING              m_scaling    = DXGI_SCALING_STRETCH;
+
+    std::atomic<bool>         m_attached          = { false };
+    std::atomic<VkResult>     m_lastAcquireStatus = { VK_SUCCESS };
+
+    bool                      m_armed                 = false;
+    bool                      m_frameHasFallbackWrite = false;
+    bool                      m_detachedForFallback   = false;
+    uint32_t                  m_frameRenderPasses     = 0u;
+
+    PresenterSync             m_sync          = { };
+    Rc<DxvkImage>             m_swapImage;
+    Rc<DxvkResourceAllocation> m_privateStorage;
+    VkImageLayout             m_privateLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    bool hasOverlayEffects() const {
+      return (m_hud && !m_hud->empty())
+          || (m_blitter && m_blitter->hasEffects());
+    }
+
+  };
+
 
   D3D11SwapChain::D3D11SwapChain(
           D3D11DXGIDevice*        pContainer,
@@ -73,6 +463,7 @@ namespace dxvk {
     CreatePresenter();
     CreateBackBuffers();
     CreateBlitter();
+    SetupDirectPresent();
   }
 
 
@@ -83,6 +474,8 @@ namespace dxvk {
       return;
 
     m_dxgiDevice->GetReflexDevice()->UnregisterSwapChain(this);
+
+    AbortDirectPresent();
 
     m_presenter->destroyResources();
     
@@ -180,6 +573,8 @@ namespace dxvk {
     const DXGI_SWAP_CHAIN_DESC1*    pDesc,
     const UINT*                     pNodeMasks,
           IUnknown* const*          ppPresentQueues) {
+    AbortDirectPresent();
+
     if (m_desc.Format != pDesc->Format)
       m_presenter->setSurfaceFormat(GetSurfaceFormat(pDesc->Format));
 
@@ -187,7 +582,13 @@ namespace dxvk {
       m_presenter->setSurfaceExtent({ pDesc->Width, pDesc->Height });
 
     m_desc = *pDesc;
+
+    m_presenter->setImageUsage(SupportsDirectPresent()
+      ? (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+      : 0u);
+
     CreateBackBuffers();
+    SetupDirectPresent();
     return S_OK;
   }
 
@@ -315,9 +716,15 @@ namespace dxvk {
     if (!m_presenter->supportsColorSpace(colorSpace))
       return E_INVALIDARG;
 
-    m_colorSpace = colorSpace;
+    if (m_colorSpace != colorSpace) {
+      AbortDirectPresent();
 
-    m_presenter->setSurfaceFormat(GetSurfaceFormat(m_desc.Format));
+      m_colorSpace = colorSpace;
+
+      m_presenter->setSurfaceFormat(GetSurfaceFormat(m_desc.Format));
+      SetupDirectPresent();
+    }
+
     return S_OK;
   }
 
@@ -448,9 +855,83 @@ namespace dxvk {
   HRESULT D3D11SwapChain::PresentImage(
             UINT                      SyncInterval,
       const DXGI_PRESENT_PARAMETERS*  pPresentParameters) {
+    // Incremental presentation is only supported with flip model presentation
+    // on native, not 100% sure about the exact validation here.
+    bool incrementalPresent = UseIncrementalPresent(pPresentParameters);
+
+    bool sequential = m_desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL ||
+                      m_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+
+    if (incrementalPresent && !sequential) {
+      Logger::err("D3D11: Incremental present only supported with sequential present modes.");
+      return DXGI_ERROR_INVALID_CALL;
+    }
+
     // Flush pending rendering commands before
     auto immediateContext = m_parent->GetContext();
     auto immediateContextLock = immediateContext->LockContext();
+
+    if (m_directPresent && !incrementalPresent) {
+      VkResult lastStatus = m_directPresent->getLastAcquireStatus();
+
+      if (lastStatus == VK_ERROR_DEVICE_LOST)
+        return DXGI_ERROR_DEVICE_REMOVED;
+
+      if (lastStatus == VK_NOT_READY || lastStatus < 0) {
+        immediateContext->EndFrame();
+        immediateContext->ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, false);
+
+        uint64_t seqNum = immediateContext->GetCurrentSequenceNumber();
+        immediateContext->FlushCsChunk();
+        immediateContext->SynchronizeCsThread(seqNum);
+
+        VkResult status = m_presenter->checkSwapChainStatus();
+
+        if (status == VK_ERROR_DEVICE_LOST)
+          return DXGI_ERROR_DEVICE_REMOVED;
+
+        if (status < 0)
+          return E_FAIL;
+
+        if (status == VK_NOT_READY)
+          return DXGI_STATUS_OCCLUDED;
+
+        m_directPresent->resetLastAcquireStatus();
+      }
+
+      immediateContext->EndFrame();
+
+      m_presenter->setSyncInterval(SyncInterval);
+
+      m_compositionBuffer = nullptr;
+      m_compositionScroll = nullptr;
+
+      D3D11PresentFlushInfo flushInfo = immediateContext->BeginPresentFlush();
+
+      m_frameId += 1;
+
+      uint64_t latencyFrameId = m_nextLatencyFrameId.exchange(0u);
+      VkRect2D srcRect = ComputeSrcPresentRect();
+
+      Rc<DxvkImage> backBufferImg = GetCommonTexture(m_backBuffers[0].ptr())->GetImage();
+
+      immediateContext->EmitCs<false>([
+        cDevice         = m_device,
+        cState          = m_directPresent,
+        cBackBufferImg  = std::move(backBufferImg),
+        cFlushInfo      = std::move(flushInfo),
+        cFrameId        = m_frameId,
+        cLatencyFrameId = latencyFrameId,
+        cClearColor     = m_clearColor,
+        cSrcRect        = srcRect
+      ] (DxvkContext* ctx) {
+        cState->present(*ctx, cDevice, cBackBufferImg,
+          cFlushInfo, cFrameId, cLatencyFrameId, cClearColor, cSrcRect);
+      });
+
+      immediateContext->EndPresentFlush(flushInfo.submissionId);
+      return S_OK;
+    }
 
     immediateContext->EndFrame();
     immediateContext->ExecuteFlush(GpuFlushType::ExplicitFlush,
@@ -477,18 +958,6 @@ namespace dxvk {
 
     VkRect2D srcRect = ComputeSrcPresentRect();
     VkRect2D dstRect = ComputeDstPresentRect(dstSize, srcRect.extent);
-
-    // Incremental presentation is only supported with flip model presentation
-    // on native, not 100% sure about the exact validation here.
-    bool incrementalPresent = UseIncrementalPresent(pPresentParameters);
-
-    bool sequential = m_desc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL ||
-                      m_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-
-    if (incrementalPresent && !sequential) {
-      Logger::err("D3D11: Incremental present only supported with sequential present modes.");
-      return DXGI_ERROR_INVALID_CALL;
-    }
 
     DirtyRectList dirtyRects;
 
@@ -626,6 +1095,9 @@ namespace dxvk {
 
     m_presenter->setSurfaceFormat(GetSurfaceFormat(m_desc.Format));
     m_presenter->setSurfaceExtent({ m_desc.Width, m_desc.Height });
+    m_presenter->setImageUsage(SupportsDirectPresent()
+      ? (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+      : 0u);
     m_presenter->setFrameRateLimit(m_targetFrameRate, GetActualFrameLatency());
 
     m_dxgiDevice->GetReflexDevice()->RegisterSwapChain(this);
@@ -712,6 +1184,60 @@ namespace dxvk {
   }
 
 
+  bool D3D11SwapChain::SupportsDirectPresent() const {
+    bool isDiscard = m_desc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD
+                  || m_desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
+
+    return isDiscard
+        && m_desc.Width > 0u
+        && m_desc.Height > 0u
+        && m_desc.SampleDesc.Count <= 1u
+        && !(m_desc.Flags & DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE)
+        && !(m_desc.BufferUsage & DXGI_USAGE_UNORDERED_ACCESS)
+        && !m_parent->Is11on12Device();
+  }
+
+
+  void D3D11SwapChain::SetupDirectPresent() {
+    m_directPresent = nullptr;
+
+    if (!SupportsDirectPresent() || m_backBuffers.size() != 1u)
+      return;
+
+    m_directPresent = new D3D11DirectPresentState(
+      m_presenter, m_blitter, m_hud, m_colorSpace, m_desc.Scaling);
+
+    Rc<DxvkImage> backBuffer = GetCommonTexture(m_backBuffers[0].ptr())->GetImage();
+    backBuffer->setDirectPresentTarget(m_directPresent);
+  }
+
+
+  void D3D11SwapChain::AbortDirectPresent() {
+    if (!m_directPresent)
+      return;
+
+    auto immediateContext = m_parent->GetContext();
+    auto immediateContextLock = immediateContext->LockContext();
+
+    Rc<DxvkImage> backBuffer = !m_backBuffers.empty()
+      ? GetCommonTexture(m_backBuffers[0].ptr())->GetImage()
+      : nullptr;
+
+    immediateContext->EmitCs<false>([
+      cState      = m_directPresent,
+      cBackBuffer = std::move(backBuffer)
+    ] (DxvkContext* ctx) {
+      cState->abort(*ctx, cBackBuffer);
+    });
+
+    uint64_t seqNum = immediateContext->GetCurrentSequenceNumber();
+    immediateContext->FlushCsChunk();
+    immediateContext->SynchronizeCsThread(seqNum);
+
+    m_directPresent = nullptr;
+  }
+
+
   void D3D11SwapChain::DestroyFrameLatencyEvent() {
     CloseHandle(m_frameLatencyEvent);
   }
@@ -754,12 +1280,16 @@ namespace dxvk {
         [[fallthrough]];
 
       case DXGI_FORMAT_R8G8B8A8_UNORM:
-      case DXGI_FORMAT_B8G8R8A8_UNORM:
         return { VK_FORMAT_R8G8B8A8_UNORM, m_colorSpace };
 
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+        return { VK_FORMAT_B8G8R8A8_UNORM, m_colorSpace };
+
       case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
         return { VK_FORMAT_R8G8B8A8_SRGB, m_colorSpace };
+
+      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return { VK_FORMAT_B8G8R8A8_SRGB, m_colorSpace };
 
       case DXGI_FORMAT_R10G10B10A2_UNORM:
         return { VK_FORMAT_A2B10G10R10_UNORM_PACK32, m_colorSpace };
@@ -787,38 +1317,7 @@ namespace dxvk {
 
 
   VkRect2D D3D11SwapChain::ComputeDstPresentRect(VkExtent2D DstSize, VkExtent2D SrcSize) const {
-    VkRect2D result = {};
-
-    switch (m_desc.Scaling) {
-      default:
-      case DXGI_SCALING_STRETCH: {
-        result.extent = DstSize;
-      } break;
-
-      case DXGI_SCALING_NONE: {
-        // TODO honour WS_EX_LAYOUTRTL
-        result.extent = SrcSize;
-      } break;
-
-      case DXGI_SCALING_ASPECT_RATIO_STRETCH: {
-        if (DstSize.width * SrcSize.height > SrcSize.width * DstSize.height) {
-          // Destination is wider than source, offset horizontally
-          result.extent.width = (SrcSize.width * DstSize.height) / SrcSize.height;
-          result.extent.height = DstSize.height;
-          result.offset.x = int32_t(DstSize.width - result.extent.width) / 2;
-        } else if (DstSize.width * SrcSize.height < SrcSize.width * DstSize.height) {
-          // Destination is taller than source, offset vertically
-          result.extent.width = DstSize.width;
-          result.extent.height = (SrcSize.height * DstSize.width) / SrcSize.width;
-          result.offset.y = int32_t(DstSize.height - result.extent.height) / 2;
-        } else {
-          // Aspect ratio matches, simple stretch.
-          result.extent = DstSize;
-        }
-      } break;
-    }
-
-    return result;
+    return ComputePresentDstRect(DstSize, SrcSize, m_desc.Scaling);
   }
 
 
