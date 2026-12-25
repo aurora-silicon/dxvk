@@ -27,6 +27,8 @@ namespace dxvk {
     HasTransformFeedback,
     HasStorageDescriptors,
     HasPreRasterWrites,
+    HasFragmentWrites,
+    HasPreRasterImageAccess,
     HasSampleRateShading,
     HasSampleMaskExport,
     HasLayerExport,

@@ -218,9 +218,10 @@ namespace dxvk {
 
   struct DxvkDeferredClear {
     Rc<DxvkImageView> imageView;
-    VkImageAspectFlags discardAspects;
-    VkImageAspectFlags clearAspects;
-    VkClearValue clearValue;
+    VkImageAspectFlags discardAspects = 0u;
+    VkImageAspectFlags clearAspects = 0u;
+    VkClearValue clearValue = { };
+    uint64_t frameId = 0u;
   };
   
   
