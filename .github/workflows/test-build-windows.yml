@@ -1,6 +1,12 @@
 name: Test Builds on Windows
 
-on: [push, pull_request, workflow_dispatch]
+# A pull request builds through its own event. Without the branch filter, every
+# commit pushed to one was built a second time for the push.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 jobs:
   build-set-windows:
