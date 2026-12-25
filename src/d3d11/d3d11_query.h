@@ -60,8 +60,58 @@ namespace dxvk {
       return m_endSubmission.exchange(0, std::memory_order_relaxed);
     }
 
+    void SetQuerySubmission(uint64_t id) {
+      m_querySubmission = id;
+      m_pendingPolls = 0u;
+    }
+
+    uint64_t GetQuerySubmission() const {
+      return m_querySubmission;
+    }
+
+    uint32_t IncrementPendingPolls() {
+      if (m_pendingPolls != ~0u)
+        m_pendingPolls++;
+      return m_pendingPolls;
+    }
+
+    static constexpr uint32_t DoNotFlushPollThreshold = 4u;
+    static constexpr uint32_t TilerPollThreshold      = 2u;
+
+    static bool ShouldFlushOnPending(
+            uint64_t  querySubmission,
+            uint64_t  currentSubmission,
+            uint64_t  completedSubmission,
+            uint32_t  pendingPolls,
+            bool      doNotFlush,
+            bool      trackStalls,
+            bool      preferRenderPassOps) {
+      // If the query's End was already flushed in a prior submission,
+      // flushing new unsubmitted commands cannot help it complete.
+      if (querySubmission && querySubmission <= currentSubmission)
+        return false;
+
+      // Honor D3D11_ASYNC_GETDATA_DONOTFLUSH for non-spinning polls, while
+      // still escalating on repeated polls so apps that spin with DONOTFLUSH
+      // cannot deadlock.
+      if (doNotFlush && pendingPolls < DoNotFlushPollThreshold)
+        return false;
+
+      // On tilers, avoid splitting an in-progress render-pass chain for a
+      // one-shot poll on a non-event/non-timestamp query while the GPU
+      // already has submitted work in flight; a spinning app flushes on the
+      // next poll.
+      if (preferRenderPassOps && !trackStalls &&
+          currentSubmission > completedSubmission &&
+          pendingPolls < TilerPollThreshold)
+        return false;
+
+      return true;
+    }
+
     void DoDeferredEnd() {
       TrackEndSubmission(0);
+      SetQuerySubmission(0);
       m_state = D3D11_VK_QUERY_ENDED;
       m_resetCtr.fetch_add(1);
     }
@@ -122,6 +172,8 @@ namespace dxvk {
     D3D10Query m_d3d10;
 
     std::atomic<uint64_t> m_endSubmission = { 0u };
+    uint64_t m_querySubmission = 0u;
+    uint32_t m_pendingPolls    = 0u;
     uint32_t m_stallMask = 0;
     bool     m_stallFlag = false;
 

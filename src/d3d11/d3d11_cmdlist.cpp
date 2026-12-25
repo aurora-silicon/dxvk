@@ -106,6 +106,13 @@ namespace dxvk {
         TrackResourceSequenceNumber(m_resources[j++].ref, seq);
     }
   }
+
+
+  void D3D11CommandList::TrackQuerySubmissions(
+          uint64_t            SubmissionId) {
+    for (const auto& query : m_queries)
+      query->SetQuerySubmission(SubmissionId);
+  }
   
   
   void D3D11CommandList::TrackResourceUsage(
