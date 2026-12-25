@@ -26,8 +26,35 @@ namespace dxvk {
     const DxvkPipelineLayout*       layout,
           uint32_t                  setMask,
           VkDescriptorSet*          sets) {
-    for (auto setIndex : bit::BitMask(setMask))
-      sets[setIndex] = alloc(trackingId, layout->getDescriptorSetLayout(setIndex));
+    if (unlikely(!setMask))
+      return;
+
+    std::array<VkDescriptorSetLayout, DxvkDescriptorSets::SetCount> layouts;
+    std::array<VkDescriptorSet, DxvkDescriptorSets::SetCount> allocated;
+    std::array<uint32_t, DxvkDescriptorSets::SetCount> indices;
+    uint32_t setCount = 0u;
+
+    for (auto setIndex : bit::BitMask(setMask)) {
+      layouts[setCount] = layout->getDescriptorSetLayout(setIndex)->getSetLayout();
+      indices[setCount] = setIndex;
+      setCount++;
+
+      if (setCount == layouts.size()) {
+        allocSets(trackingId, setCount, layouts.data(), allocated.data());
+
+        for (uint32_t i = 0u; i < setCount; i++)
+          sets[indices[i]] = allocated[i];
+
+        setCount = 0u;
+      }
+    }
+
+    if (setCount) {
+      allocSets(trackingId, setCount, layouts.data(), allocated.data());
+
+      for (uint32_t i = 0u; i < setCount; i++)
+        sets[indices[i]] = allocated[i];
+    }
   }
 
 
@@ -41,33 +68,41 @@ namespace dxvk {
   VkDescriptorSet DxvkDescriptorPool::alloc(
           uint64_t                  trackingId,
           VkDescriptorSetLayout     layout) {
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    allocSets(trackingId, 1u, &layout, &set);
+    return set;
+  }
+
+
+  void DxvkDescriptorPool::allocSets(
+          uint64_t                  trackingId,
+          uint32_t                  setCount,
+    const VkDescriptorSetLayout*    layouts,
+          VkDescriptorSet*          sets) {
     auto vk = m_device->vkd();
 
     VkResult vr = VK_ERROR_OUT_OF_POOL_MEMORY;
-    VkDescriptorSet set = VK_NULL_HANDLE;
 
     VkDescriptorSetAllocateInfo info = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     info.descriptorPool = m_pool.second.pool;
-    info.descriptorSetCount = 1u;
-    info.pSetLayouts = &layout;
+    info.descriptorSetCount = setCount;
+    info.pSetLayouts = layouts;
 
     if (likely(info.descriptorPool))
-      vr = vk->vkAllocateDescriptorSets(vk->device(), &info, &set);
+      vr = vk->vkAllocateDescriptorSets(vk->device(), &info, sets);
 
     if (unlikely(vr != VK_SUCCESS)) {
       m_pool = getNextPool();
 
       info.descriptorPool = m_pool.second.pool;
-      vr = vk->vkAllocateDescriptorSets(vk->device(), &info, &set);
+      vr = vk->vkAllocateDescriptorSets(vk->device(), &info, sets);
 
       if (vr != VK_SUCCESS)
         throw DxvkError(str::format("Failed to allocate descriptor set: ", vr));
     }
 
     m_pool.second.trackingId = trackingId;
-
-    m_setsAllocated++;
-    return set;
+    m_setsAllocated += setCount;
   }
 
 
