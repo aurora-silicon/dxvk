@@ -1052,7 +1052,8 @@ namespace dxvk {
       m_flags.set(DxvkGraphicsPipelineFlag::HasRasterizerDiscard);
 
     if (m_shaders.gs && m_shaders.gs->metadata().flags.test(DxvkShaderFlag::HasTransformFeedback)) {
-      m_flags.set(DxvkGraphicsPipelineFlag::HasTransformFeedback);
+      m_flags.set(DxvkGraphicsPipelineFlag::HasTransformFeedback,
+                  DxvkGraphicsPipelineFlag::HasPreRasterWrites);
 
       m_barrier.stages |= VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT;
       m_barrier.access |= VK_ACCESS_TRANSFORM_FEEDBACK_COUNTER_READ_BIT_EXT
@@ -1062,6 +1063,15 @@ namespace dxvk {
 
     if (m_barrier.access & VK_ACCESS_SHADER_WRITE_BIT) {
       m_flags.set(DxvkGraphicsPipelineFlag::HasStorageDescriptors);
+
+      constexpr VkShaderStageFlags PreRasterStages
+        = VK_SHADER_STAGE_VERTEX_BIT
+        | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
+        | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+        | VK_SHADER_STAGE_GEOMETRY_BIT;
+
+      if (m_layout.getWriteStageMask() & PreRasterStages)
+        m_flags.set(DxvkGraphicsPipelineFlag::HasPreRasterWrites);
 
       if (m_layout.getHazardousStageMask())
         m_flags.set(DxvkGraphicsPipelineFlag::UnrollMergedDraws);
