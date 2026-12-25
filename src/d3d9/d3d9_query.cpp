@@ -155,11 +155,24 @@ namespace dxvk {
 
     HRESULT hr = this->GetQueryData(pData, dwSize);
 
+    if ((hr == S_OK || hr == S_FALSE) && this->HasEndSubmission())
+      m_parent->NotifyQueryPolled(this->TakeEndSubmission());
+
     // If we get S_FALSE and it's not from the fact
     // they didn't call end, do some flushy stuff...
     if (flush && hr == S_FALSE && m_state != D3D9_VK_QUERY_BEGUN) {
-      this->NotifyStall();
-      m_parent->ConsiderFlush(GpuFlushType::ImplicitSynchronization);
+      const uint32_t pendingPolls = this->IncrementPendingPolls();
+
+      if (ShouldFlushOnPending(
+            m_querySubmission,
+            m_parent->GetSubmissionId(),
+            m_parent->GetCompletedSubmissionId(),
+            pendingPolls,
+            this->TrackStalls(),
+            m_parent->GetDXVKDevice()->perfHints().preferRenderPassOps)) {
+        this->NotifyStall();
+        m_parent->ConsiderFlush(GpuFlushType::ImplicitSynchronization);
+      }
     }
 
     return hr;

@@ -99,6 +99,12 @@ namespace dxvk {
     small_vector<DescriptorPool, 64u> m_pools;
     std::pair<size_t, DescriptorPool> m_pool;
 
+    void allocSets(
+            uint64_t                  trackingId,
+            uint32_t                  setCount,
+      const VkDescriptorSetLayout*    layouts,
+            VkDescriptorSet*          sets);
+
     std::pair<size_t, DescriptorPool> getNextPool();
 
     VkDescriptorPool createDescriptorPool() const;
