@@ -41,7 +41,7 @@ namespace dxvk {
     resolveInfo.mipLevels = 1u;
     resolveInfo.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
     resolveInfo.stages = m_device->getShaderPipelineStages();
-    resolveInfo.access = VK_ACCESS_SHADER_READ_BIT;
+    resolveInfo.access = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     resolveInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     resolveInfo.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     resolveInfo.transient = VK_TRUE;

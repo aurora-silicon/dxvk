@@ -231,7 +231,7 @@ namespace dxvk {
     /** Image view type */
     VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
     /** Access flags for the resource in the shader */
-    VkAccessFlags access = 0u;
+    VkAccessFlags2 access = 0u;
     /** Additional binding properties */
     DxvkDescriptorFlags flags = 0u;
     /** Order-invariant access type, if any */
@@ -261,7 +261,7 @@ namespace dxvk {
       m_stages    (uint8_t(stages)),
       m_index     (uint16_t(binding.resourceIndex)),
       m_viewType  (uint8_t(binding.viewType)),
-      m_access    (uint8_t(binding.access)),
+      m_access    (encodeAccess(binding.access)),
       m_accessOp  (binding.accessOp),
       m_flags     (binding.flags),
       m_set       (uint8_t(binding.set)),
@@ -344,10 +344,56 @@ namespace dxvk {
 
     /**
      * \brief Queries shader access types
-     * \returns Access types
+     * \returns Synchronization2 access types
      */
-    VkAccessFlags getAccess() const {
-      return VkAccessFlags(m_access);
+    VkAccessFlags2 getAccess() const {
+      VkAccessFlags2 result = 0u;
+
+      if (m_access & VK_ACCESS_UNIFORM_READ_BIT)
+        result |= VK_ACCESS_2_UNIFORM_READ_BIT;
+
+      if (m_access & VK_ACCESS_SHADER_READ_BIT) {
+        switch (getDescriptorType()) {
+          case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+          case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+          case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+            result |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            break;
+
+          case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+          case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            result |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+            break;
+
+          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+          case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+            result |= VK_ACCESS_2_UNIFORM_READ_BIT;
+            break;
+
+          default:
+            result |= VK_ACCESS_2_SHADER_READ_BIT;
+            break;
+        }
+      }
+
+      if (m_access & VK_ACCESS_SHADER_WRITE_BIT) {
+        switch (getDescriptorType()) {
+          case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+          case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+          case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            result |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            break;
+
+          default:
+            result |= VK_ACCESS_2_SHADER_WRITE_BIT;
+            break;
+        }
+      }
+
+      return result;
     }
 
     /**
@@ -484,6 +530,21 @@ namespace dxvk {
     uint8_t             m_arrayIndex        = 0u;
     uint8_t             m_arraySize         = 0u;
     uint16_t            m_blockOffset       = 0u;
+
+    static uint8_t encodeAccess(VkAccessFlags2 access) {
+      uint8_t result = uint8_t(access & (
+        VK_ACCESS_UNIFORM_READ_BIT |
+        VK_ACCESS_SHADER_READ_BIT  |
+        VK_ACCESS_SHADER_WRITE_BIT));
+
+      if (access & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT))
+        result |= VK_ACCESS_SHADER_READ_BIT;
+
+      if (access & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+        result |= VK_ACCESS_SHADER_WRITE_BIT;
+
+      return result;
+    }
 
     uint64_t encodeNumeric() const {
       return uint64_t(m_arrayIndex + m_blockOffset)
@@ -1843,8 +1904,8 @@ namespace dxvk {
    * accessed by this pipeline.
    */
   struct DxvkGlobalPipelineBarrier {
-    VkPipelineStageFlags  stages = 0u;
-    VkAccessFlags         access = 0u;
+    VkPipelineStageFlags2 stages = 0u;
+    VkAccessFlags2        access = 0u;
   };
 
 

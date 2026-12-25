@@ -31,7 +31,7 @@ namespace dxvk {
     VkPipelineStageFlags stages = 0u;
 
     /// Allowed access patterns
-    VkAccessFlags access = 0u;
+    VkAccessFlags2 access = 0u;
 
     /// Buffer create flags
     VkBufferCreateFlags flags = 0;

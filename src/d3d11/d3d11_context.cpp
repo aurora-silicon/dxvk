@@ -6015,7 +6015,7 @@ namespace dxvk {
       bufferInfo.size = sizeof(D3D11InstanceData) * D3D11ClassInstanceState::MaxInstances;
       bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
       bufferInfo.stages = GetShaderStage(ShaderStage);
-      bufferInfo.access = VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+      bufferInfo.access = VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
       bufferInfo.debugName = "Instance data";
 
       m_instanceData[ShaderStage] = m_device->createBuffer(bufferInfo,

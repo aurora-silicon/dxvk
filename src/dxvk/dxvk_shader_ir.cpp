@@ -520,7 +520,9 @@ namespace dxvk {
         dxbc_spv::ir::ScalarType::eSrv, regSpace, regIndex);
       binding.descriptorType = determineDescriptorType(*op);
       binding.descriptorCount = regCount;
-      binding.access = VK_ACCESS_SHADER_READ_BIT;
+      binding.access = binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+        ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+        : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       binding.viewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
 
       if (dxbc_spv::ir::resourceIsMultisampled(resourceKind))
@@ -559,10 +561,10 @@ namespace dxvk {
       binding.viewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
 
       if (!(uavFlags & dxbc_spv::ir::UavFlag::eWriteOnly))
-        binding.access |= VK_ACCESS_SHADER_READ_BIT;
+        binding.access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
 
       if (!(uavFlags & dxbc_spv::ir::UavFlag::eReadOnly)) {
-        binding.access |= VK_ACCESS_SHADER_WRITE_BIT;
+        binding.access |= VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         binding.accessOp = determineAccessOpForUav(op);
       }
 
@@ -933,10 +935,10 @@ namespace dxvk {
           dxbc_spv::ir::ScalarType::eCbv, regSpace, regIndex);
         binding.descriptorType = determineDescriptorType(op);
         binding.descriptorCount = regCount;
-        binding.access = VK_ACCESS_UNIFORM_READ_BIT;
+        binding.access = VK_ACCESS_2_UNIFORM_READ_BIT;
 
         if (binding.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
-          binding.access = VK_ACCESS_SHADER_READ_BIT;
+          binding.access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
 
         binding.flags.set(DxvkDescriptorFlag::UniformBuffer);
 
@@ -1271,7 +1273,7 @@ namespace dxvk {
           binding.resourceIndex = m_shader.determineResourceIndex(m_stage,
             dxbc_spv::ir::ScalarType::eUavCounter, regSpace, regIndex);
           binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-          binding.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+          binding.access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
           binding.blockOffset = MaxSharedPushDataSize + m_localPushDataOffset;
           binding.flags.set(DxvkDescriptorFlag::PushData);
 
@@ -1302,7 +1304,7 @@ namespace dxvk {
           dxbc_spv::ir::ScalarType::eUavCounter, regSpace, regIndex);
         binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         binding.descriptorCount = regCount;
-        binding.access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        binding.access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
 
         addBinding(binding);
       }

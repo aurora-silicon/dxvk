@@ -39,7 +39,7 @@ namespace dxvk {
     vertexBlendBinding.binding         = D3D9ShaderResourceMapping::CbvIndex::VSVertexBlendData;
     vertexBlendBinding.resourceIndex   = D3D9ShaderResourceMapping::CbvIndex::VSVertexBlendData;
     vertexBlendBinding.descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    vertexBlendBinding.access          = VK_ACCESS_SHADER_READ_BIT;
+    vertexBlendBinding.access          = VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     vertexBlendBinding.flags.set(DxvkDescriptorFlag::UniformBuffer);
 
     auto& clipPlanesBinding = bindings.emplace_back();
@@ -73,7 +73,7 @@ namespace dxvk {
     sharedDataBinding.binding         = D3D9ShaderResourceMapping::CbvIndex::PSShared;
     sharedDataBinding.resourceIndex   = D3D9ShaderResourceMapping::CbvIndex::PSShared;
     sharedDataBinding.descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    sharedDataBinding.access          = VK_ACCESS_SHADER_READ_BIT;
+    sharedDataBinding.access          = VK_ACCESS_2_UNIFORM_READ_BIT;
     sharedDataBinding.flags.set(DxvkDescriptorFlag::UniformBuffer);
 
     uint32_t textureBindingId = D3D9ShaderResourceMapping::computeTextureBinding(D3D9ShaderType::PixelShader, 0u);
@@ -83,7 +83,7 @@ namespace dxvk {
     textureBinding.binding         = textureBindingId;
     textureBinding.resourceIndex   = textureBindingId;
     textureBinding.descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-    textureBinding.access          = VK_ACCESS_SHADER_READ_BIT;
+    textureBinding.access          = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
     textureBinding.descriptorCount = caps::TextureStageCount;
 
     for (uint32_t i = 0; i < caps::TextureStageCount; i++) {

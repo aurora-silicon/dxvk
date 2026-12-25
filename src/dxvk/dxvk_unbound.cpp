@@ -68,9 +68,10 @@ namespace dxvk {
                     | VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT;
     info.stages     = VK_PIPELINE_STAGE_TRANSFER_BIT
                     | m_device->getShaderPipelineStages();
-    info.access     = VK_ACCESS_UNIFORM_READ_BIT
-                    | VK_ACCESS_SHADER_READ_BIT
-                    | VK_ACCESS_SHADER_WRITE_BIT;
+    info.access     = VK_ACCESS_2_UNIFORM_READ_BIT
+                    | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     info.debugName  = "Null buffer";
     
     Rc<DxvkBuffer> buffer = m_device->createBuffer(info,

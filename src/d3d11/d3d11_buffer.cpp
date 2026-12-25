@@ -47,7 +47,8 @@ namespace dxvk {
       info.usage  |= VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
                   |  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
       info.stages |= m_parent->GetEnabledShaderStages();
-      info.access |= VK_ACCESS_SHADER_READ_BIT;
+      info.access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+                  |  VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     }
     
     if (pDesc->BindFlags & D3D11_BIND_STREAM_OUTPUT) {
@@ -60,8 +61,8 @@ namespace dxvk {
       info.usage  |= VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT
                   |  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
       info.stages |= m_parent->GetEnabledShaderStages();
-      info.access |= VK_ACCESS_SHADER_READ_BIT
-                  |  VK_ACCESS_SHADER_WRITE_BIT;
+      info.access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                  |  VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     }
     
     if (pDesc->MiscFlags & D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS) {

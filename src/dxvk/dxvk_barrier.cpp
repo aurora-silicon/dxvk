@@ -484,6 +484,37 @@ namespace dxvk {
     }
 
     if (needsImageBarrier) {
+      if (barrier.oldLayout == barrier.newLayout
+       && barrier.srcQueueFamilyIndex == barrier.dstQueueFamilyIndex) {
+        for (size_t i = m_imageBarriers.size(); i > 0u; i--) {
+          auto& existing = m_imageBarriers[i - 1u];
+
+          if (existing.image != barrier.image)
+            continue;
+
+          // Never merge across an intervening layout or queue transition on the same image.
+          if (existing.oldLayout != existing.newLayout
+           || existing.srcQueueFamilyIndex != existing.dstQueueFamilyIndex)
+            break;
+
+          if (existing.oldLayout == barrier.oldLayout
+           && existing.newLayout == barrier.newLayout
+           && existing.srcQueueFamilyIndex == barrier.srcQueueFamilyIndex
+           && existing.dstQueueFamilyIndex == barrier.dstQueueFamilyIndex
+           && existing.subresourceRange.aspectMask == barrier.subresourceRange.aspectMask
+           && existing.subresourceRange.baseMipLevel == barrier.subresourceRange.baseMipLevel
+           && existing.subresourceRange.levelCount == barrier.subresourceRange.levelCount
+           && existing.subresourceRange.baseArrayLayer == barrier.subresourceRange.baseArrayLayer
+           && existing.subresourceRange.layerCount == barrier.subresourceRange.layerCount) {
+            existing.srcStageMask |= srcStages;
+            existing.srcAccessMask |= srcAccess;
+            existing.dstStageMask |= dstStages;
+            existing.dstAccessMask |= dstAccess;
+            return;
+          }
+        }
+      }
+
       auto& entry = m_imageBarriers.emplace_back(barrier);
 
       entry.srcStageMask = srcStages;
