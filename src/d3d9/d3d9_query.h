@@ -55,8 +55,67 @@ namespace dxvk {
       return m_queryType == D3DQUERYTYPE_EVENT;
     }
 
+    bool TrackStalls() const {
+      return m_queryType == D3DQUERYTYPE_EVENT
+          || m_queryType == D3DQUERYTYPE_TIMESTAMP
+          || m_queryType == D3DQUERYTYPE_TIMESTAMPDISJOINT;
+    }
+
     bool IsStalling() const {
       return m_stallFlag;
+    }
+
+    void TrackEndSubmission(uint64_t id) {
+      m_endSubmission.store(id, std::memory_order_relaxed);
+    }
+
+    bool HasEndSubmission() const {
+      return m_endSubmission.load(std::memory_order_relaxed) != 0;
+    }
+
+    uint64_t TakeEndSubmission() {
+      return m_endSubmission.exchange(0, std::memory_order_relaxed);
+    }
+
+    void SetQuerySubmission(uint64_t id) {
+      m_querySubmission = id;
+      m_pendingPolls = 0u;
+    }
+
+    uint64_t GetQuerySubmission() const {
+      return m_querySubmission;
+    }
+
+    uint32_t IncrementPendingPolls() {
+      if (m_pendingPolls != ~0u)
+        m_pendingPolls++;
+      return m_pendingPolls;
+    }
+
+    static constexpr uint32_t TilerPollThreshold = 2u;
+
+    static bool ShouldFlushOnPending(
+            uint64_t  querySubmission,
+            uint64_t  currentSubmission,
+            uint64_t  completedSubmission,
+            uint32_t  pendingPolls,
+            bool      trackStalls,
+            bool      preferRenderPassOps) {
+      // If the query's End was already flushed in a prior submission,
+      // flushing new unsubmitted commands cannot help it complete.
+      if (querySubmission && querySubmission <= currentSubmission)
+        return false;
+
+      // On tilers, avoid splitting an in-progress render-pass chain for a
+      // one-shot poll on a non-event/non-timestamp query while the GPU
+      // already has submitted work in flight; a spinning app flushes on the
+      // next poll.
+      if (preferRenderPassOps && !trackStalls
+       && currentSubmission > completedSubmission
+       && pendingPolls < TilerPollThreshold)
+        return false;
+
+      return true;
     }
 
     void NotifyEnd() {
@@ -77,6 +136,9 @@ namespace dxvk {
     std::array<Rc<DxvkQuery>, MaxGpuQueries> m_query;
     std::array<Rc<DxvkEvent>, MaxGpuEvents>  m_event;
 
+    std::atomic<uint64_t> m_endSubmission = { 0u };
+    uint64_t m_querySubmission = 0u;
+    uint32_t m_pendingPolls    = 0u;
     uint32_t m_stallMask = 0;
     bool     m_stallFlag = false;
 

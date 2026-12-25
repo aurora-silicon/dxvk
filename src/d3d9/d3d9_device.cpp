@@ -1222,6 +1222,7 @@ namespace dxvk {
         VkOffset3D { 0, 0, 0 }, cLevelExtent);
     });
 
+    AddCost(GpuCostEstimate::Transfer);
     dstTexInfo->SetNeedsReadback(dst->GetSubresource(), true);
     TrackTextureMappingBufferSequenceNumber(dstTexInfo, dst->GetSubresource());
 
@@ -1517,6 +1518,7 @@ namespace dxvk {
       });
     }
 
+    AddCost(GpuCostEstimate::Transfer);
     dstTextureInfo->SetNeedsReadback(dst->GetSubresource(), true);
 
     if (dstTextureInfo->IsAutomaticMip())
@@ -1658,6 +1660,7 @@ namespace dxvk {
       });
     }
 
+    AddCost(GpuCostEstimate::Transfer);
     dstTextureInfo->SetNeedsReadback(dst->GetSubresource(), true);
 
     if (dstTextureInfo->IsAutomaticMip())
@@ -1760,10 +1763,12 @@ namespace dxvk {
 
     m_state.renderTargets[RenderTargetIndex] = rt;
 
-    // Do a strong flush if the first render target is changed.
-    ConsiderFlush(RenderTargetIndex == 0
-      ? GpuFlushType::ImplicitStrongHint
-      : GpuFlushType::ImplicitWeakHint);
+    if (RenderTargetIndex == 0) {
+      AddCost(GpuCostEstimate::RenderPass);
+      NotifyRenderPassBoundary(GpuFlushType::ImplicitStrongHint);
+    } else {
+      ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+    }
 
     m_dirty.set(D3D9DeviceDirtyFlag::Framebuffer);
 
@@ -1854,6 +1859,9 @@ namespace dxvk {
     if (m_state.depthStencil == ds)
       return D3D_OK;
 
+    if (m_state.renderTargets[0] == nullptr)
+      AddCost(GpuCostEstimate::RenderPass);
+
     ConsiderFlush(GpuFlushType::ImplicitWeakHint);
     m_dirty.set(D3D9DeviceDirtyFlag::Framebuffer);
 
@@ -1914,7 +1922,7 @@ namespace dxvk {
     if (unlikely(!m_inScene))
       return D3DERR_INVALIDCALL;
 
-    ConsiderFlush(GpuFlushType::ImplicitStrongHint);
+    NotifyRenderPassBoundary(GpuFlushType::ImplicitStrongHint);
 
     m_inScene = false;
 
@@ -5455,6 +5463,7 @@ namespace dxvk {
           cConvertFormat, cDstImage, cDstLayers, cSrcSlice);
       });
     }
+    AddCost(GpuCostEstimate::Transfer);
     UnmapTextures();
     ConsiderFlush(GpuFlushType::ImplicitWeakHint);
   }
@@ -5471,6 +5480,8 @@ namespace dxvk {
     ] (DxvkContext* ctx) {
       ctx->generateMipmaps(cImageView, DecodeFilter(cFilter));
     });
+
+    AddCost(GpuCostEstimate::Transfer);
   }
 
 
@@ -5652,6 +5663,7 @@ namespace dxvk {
     pResource->DirtyRange().Clear();
     TrackBufferMappingBufferSequenceNumber(pResource);
 
+    AddCost(GpuCostEstimate::Transfer);
     UnmapTextures();
     ConsiderFlush(GpuFlushType::ImplicitWeakHint);
     return D3D_OK;
@@ -5930,8 +5942,34 @@ namespace dxvk {
     uint64_t chunkId = GetCurrentSequenceNumber();
     uint64_t submissionId = m_submissionFence->value();
 
-    if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, 0u))
+    if (m_flushTracker.considerFlush(FlushType, chunkId, submissionId, m_estimatedCost))
       ExecuteFlush(false);
+  }
+
+
+  void D3D9DeviceEx::NotifyRenderPassBoundary(GpuFlushType NonTilerHint) {
+    if (m_dxvkDevice->perfHints().preferRenderPassOps) {
+      // On tilers, avoid splitting a frame across render pass or scene
+      // boundaries while still honoring the cost safety threshold and any
+      // previously deferred stronger flush request.
+      ConsiderFlush(GpuFlushType::ImplicitWeakHint);
+
+      GpuFlushType pending = m_flushTracker.getPendingType();
+
+      if (pending != GpuFlushType::None)
+        ExecuteFlush(false);
+    } else {
+      ConsiderFlush(NonTilerHint);
+    }
+  }
+
+
+  void D3D9DeviceEx::NotifyQueryPolled(uint64_t EndSubmission) {
+    // A first poll more than a full submission queue behind its End indicates
+    // that the application can overlap recording and submission with work.
+    if (EndSubmission && m_submissionId >= EndSubmission
+     && m_submissionId - EndSubmission >= MaxNumQueuedCommandBuffers)
+      m_workerUntil = m_submissionId + MaxNumQueuedCommandBuffers;
   }
 
 
@@ -6178,10 +6216,16 @@ namespace dxvk {
       ctx->flushCommandList(nullptr, cSubmissionId);
     });
 
+    // Replaying a single immediate chunk can avoid two thread handoffs before
+    // the application waits on its event. Keep multi-chunk flushes asynchronous.
+    if (m_eventSubmission == submissionId && m_csSeqNum == m_flushSeqNum && submissionId > m_workerUntil)
+      m_csChunk->allowCallerExecution();
+
     FlushCsChunk();
 
     m_flushSeqNum = m_csSeqNum;
     m_flushTracker.notifyFlush(m_flushSeqNum, submissionId);
+    m_estimatedCost = 0u;
 
     // If necessary, block calling thread until the
     // Vulkan queue submission is performed.
@@ -7840,6 +7884,14 @@ namespace dxvk {
     EmitCs([cQuery = Com<D3D9Query, false>(pQuery)](DxvkContext* ctx) {
       cQuery->End(ctx);
     });
+
+    const uint64_t querySubmission = m_submissionId + 1;
+    pQuery->SetQuerySubmission(querySubmission);
+
+    if (pQuery->IsEvent()) {
+      m_eventSubmission = querySubmission;
+      pQuery->TrackEndSubmission(querySubmission);
+    }
 
     pQuery->NotifyEnd();
     if (unlikely(pQuery->IsEvent())) {

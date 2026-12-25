@@ -1072,6 +1072,16 @@ namespace dxvk {
 
     void ConsiderFlush(GpuFlushType FlushType);
 
+    uint64_t GetSubmissionId() const {
+      return m_submissionId;
+    }
+
+    uint64_t GetCompletedSubmissionId() const {
+      return m_submissionFence->value();
+    }
+
+    void NotifyQueryPolled(uint64_t EndSubmission);
+
     bool ChangeReportedMemory(int64_t delta) {
       if (m_d3dCompatibility.test(D3DCompatibility::D3D9Ex))
         return true;
@@ -1281,6 +1291,12 @@ namespace dxvk {
     }
 
     void ExecuteFlush(bool Synchronize9On12);
+
+    void NotifyRenderPassBoundary(GpuFlushType NonTilerHint);
+
+    void AddCost(uint64_t Value) {
+      m_estimatedCost += Value;
+    }
 
     void DetermineConstantLayouts(bool canSWVP);
 
@@ -1667,6 +1683,9 @@ namespace dxvk {
     uint64_t                        m_submissionId = 0ull;
 
     uint64_t                        m_flushSeqNum = 0ull;
+    uint64_t                        m_eventSubmission = 0ull;
+    uint64_t                        m_workerUntil = 0ull;
+    uint64_t                        m_estimatedCost = 0ull;
     GpuFlushTracker                 m_flushTracker;
 
     std::atomic<int64_t>            m_availableMemory = { 0 };
