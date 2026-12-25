@@ -354,7 +354,10 @@ namespace dxvk {
       }
 
       m_blitter->present(contextObjects, m_hud, clearColor,
-        dstView, dstRect, srcView, srcRect);
+        dstView, dstRect, srcView, srcRect,
+        acquireAlreadySubmitted
+          ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+          : VK_PIPELINE_STAGE_2_NONE);
 
       ctx.endFrame();
 

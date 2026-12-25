@@ -136,7 +136,8 @@ namespace dxvk {
       const Rc<DxvkImageView>&  dstView,
             VkRect2D            dstRect,
       const Rc<DxvkImageView>&  srcView,
-            VkRect2D            srcRect);
+            VkRect2D            srcRect,
+            VkPipelineStageFlags2 dstSrcStageMask = VK_PIPELINE_STAGE_2_NONE);
 
     /**
      * \brief Sets gamma ramp
