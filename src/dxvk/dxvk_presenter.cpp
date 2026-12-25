@@ -99,8 +99,8 @@ namespace dxvk {
     updateSwapChain();
 
     // Don't acquire if we already did so after present
-    if (m_acquireStatus == VK_NOT_READY && m_swapchain) {
-      PresenterSync sync = m_semaphores.at(m_frameIndex);
+    if ((m_acquireStatus == VK_NOT_READY || m_acquireStatus == VK_TIMEOUT) && m_swapchain) {
+      PresenterSync& sync = m_semaphores.at(m_frameIndex);
 
       waitForSwapchainFence(sync);
 
@@ -112,6 +112,13 @@ namespace dxvk {
         m_device->notifyDeviceLost();
         return m_acquireStatus;
       }
+    }
+
+    // Wine's managed child surfaces can return early to avoid blocking window
+    // updates. Keep the last frame and let the caller retry without recreating.
+    if (m_swapchain && (m_acquireStatus == VK_NOT_READY || m_acquireStatus == VK_TIMEOUT)) {
+      m_acquireStatus = VK_NOT_READY;
+      return VK_NOT_READY;
     }
 
     // This is a normal occurence, but may be useful for
@@ -134,7 +141,7 @@ namespace dxvk {
       if (vr != VK_SUCCESS)
         return softError(vr);
 
-      PresenterSync sync = m_semaphores.at(m_frameIndex);
+      PresenterSync& sync = m_semaphores.at(m_frameIndex);
 
       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
         m_swapchain, std::numeric_limits<uint64_t>::max(),
@@ -142,6 +149,13 @@ namespace dxvk {
 
       if (m_acquireStatus == VK_ERROR_DEVICE_LOST)
         m_device->notifyDeviceLost();
+
+      // A fresh swapchain can also be temporarily unavailable. Do not expose
+      // an image or set m_presentPending until acquisition actually succeeds.
+      if (m_acquireStatus == VK_NOT_READY || m_acquireStatus == VK_TIMEOUT) {
+        m_acquireStatus = VK_NOT_READY;
+        return VK_NOT_READY;
+      }
 
       if (m_acquireStatus < 0) {
         Logger::info(str::format("Presenter: Got ", m_acquireStatus, " from fresh swapchain"));
