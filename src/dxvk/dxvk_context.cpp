@@ -8979,6 +8979,20 @@ namespace dxvk {
 
     // Check whether we can actually start the render pass as unsynchronized.
     if (!m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
+      // Prepare direct-present color targets before hazard tracking so any
+      // pre-acquire command list flush resets pipeline and barrier state cleanly.
+      for (uint32_t i = 0u; i < MaxNumRenderTargets; i++) {
+        const auto& colorTarget = m_state.om.framebufferInfo.getColorTarget(i);
+
+        if (colorTarget.view && unlikely(colorTarget.view->image()->hasDirectPresentTarget())) {
+          uint64_t prevTrackingId = m_trackingId;
+          prepareDirectPresentWrite(*colorTarget.view->image(), false, true);
+
+          if (unlikely(m_trackingId != prevTrackingId))
+            return this->commitGraphicsState<Indexed, Indirect, Resolve>();
+        }
+      }
+
       if (renderPassStartUnsynchronized()) {
         m_flags.set(DxvkContextFlag::GpRenderPassUnsynchronized);
         m_unsynchronizedDrawCount = 0u;
@@ -9043,8 +9057,14 @@ namespace dxvk {
 
     // Start the render pass. This must happen before any render state
     // is set up so that we can safely use secondary command buffers.
-    if (!m_flags.test(DxvkContextFlag::GpRenderPassActive))
+    if (!m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
       this->beginRenderPass();
+
+      if (unlikely(m_flags.test(DxvkContextFlag::GpDirtyPipeline))) {
+        if (unlikely(!this->updateGraphicsPipeline()))
+          return false;
+      }
+    }
 
     // If there are any pending clears, record them now
     if (unlikely(!m_deferredClears.empty()))

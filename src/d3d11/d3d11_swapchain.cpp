@@ -128,6 +128,12 @@ namespace dxvk {
         return;
       }
 
+      // Flush prior offscreen GPU work before acquiring the WSI image so that
+      // earlier passes neither block on the CPU behind acquireNextImage() nor
+      // stall on the GPU behind the TOP_OF_PIPE WSI acquire semaphore wait.
+      if (ctx.hasPendingExecCommands())
+        ctx.flushCommandList(nullptr, 0u);
+
       PresenterSync sync = { };
       Rc<DxvkImage> swapImage;
 
