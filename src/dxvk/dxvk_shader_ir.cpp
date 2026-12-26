@@ -272,6 +272,7 @@ namespace dxvk {
       rewriteConstantBuffers();
       rewriteUavCounters();
       rewritePushData();
+      rewriteRovLocks();
 
       if (m_sharedPushDataOffset) {
         auto stageMask = (m_metadata.stage & VK_SHADER_STAGE_ALL_GRAPHICS)
@@ -915,6 +916,24 @@ namespace dxvk {
           default:
             dxbc_spv_unreachable();
             break;
+        }
+      }
+    }
+
+
+    void rewriteRovLocks() {
+      if (m_stage != dxbc_spv::ir::ShaderStage::ePixel
+       || !m_info.options.flags.test(DxvkShaderCompileFlag::UseSampleInterlockForRov))
+        return;
+
+      auto [begin, end] = m_builder.getCode();
+
+      for (auto iter = begin; iter != end; ++iter) {
+        if (iter->getOpCode() == dxbc_spv::ir::OpCode::eRovScopedLockBegin
+         && dxbc_spv::ir::RovScope(iter->getOperand(1u)) == dxbc_spv::ir::RovScope::ePixel) {
+          auto memoryTypes = dxbc_spv::ir::MemoryTypeFlags(iter->getOperand(0u));
+          m_builder.rewriteOp(iter->getDef(), dxbc_spv::ir::Op::RovScopedLockBegin(
+            memoryTypes, dxbc_spv::ir::RovScope::eSample));
         }
       }
     }

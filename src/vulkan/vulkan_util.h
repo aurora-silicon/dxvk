@@ -12,6 +12,10 @@
 
 namespace dxvk::vk {
 
+  // Khronos-registered driver ID for Aurora Silicon's Borealis driver
+  // (VK_DRIVER_ID_AURORA_BOREALIS = 35), not yet present in older headers.
+  constexpr static VkDriverId DriverIdAuroraBorealis = VkDriverId(35);
+
   constexpr static VkAccessFlags AccessReadMask
     = VK_ACCESS_INDIRECT_COMMAND_READ_BIT
     | VK_ACCESS_INDEX_READ_BIT

@@ -2107,6 +2107,8 @@ namespace dxvk {
                                 || driver == VK_DRIVER_ID_MESA_LLVMPIPE
                                 || driver == VK_DRIVER_ID_MESA_TURNIP
                                 || driver == VK_DRIVER_ID_MESA_NVK
+                                || driver == VK_DRIVER_ID_MESA_HONEYKRISP
+                                || driver == vk::DriverIdAuroraBorealis
                                 || driver == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
 
             if (!std::exchange(m_calibrationWarned, true)) {

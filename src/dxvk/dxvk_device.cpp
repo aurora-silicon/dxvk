@@ -705,6 +705,7 @@ namespace dxvk {
     bool tilerMode = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP)
                   || m_adapter->matchesDriver(VK_DRIVER_ID_QUALCOMM_PROPRIETARY)
                   || m_adapter->matchesDriver(VK_DRIVER_ID_MESA_HONEYKRISP)
+                  || m_adapter->matchesDriver(vk::DriverIdAuroraBorealis)
                   || m_adapter->matchesDriver(VK_DRIVER_ID_MOLTENVK)
                   || m_adapter->matchesDriver(VK_DRIVER_ID_MESA_PANVK)
                   || m_adapter->matchesDriver(VK_DRIVER_ID_ARM_PROPRIETARY)
@@ -813,9 +814,16 @@ namespace dxvk {
      && !m_adapter->matchesDriver(VK_DRIVER_ID_MESA_NVK)
      && !m_adapter->matchesDriver(VK_DRIVER_ID_MESA_TURNIP)
      && !m_adapter->matchesDriver(VK_DRIVER_ID_MESA_HONEYKRISP)
+     && !m_adapter->matchesDriver(vk::DriverIdAuroraBorealis)
      && !m_adapter->matchesDriver(VK_DRIVER_ID_MESA_LLVMPIPE)
      && !m_adapter->matchesDriver(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA))
       m_shaderOptions.flags.set(DxvkShaderCompileFlag::LowerConstantArrays);
+
+    // On devices that only support sample-granularity fragment shader interlock,
+    // lower pixel-scope ROV locks to sample-scope locks so ROVs remain usable.
+    if (!m_features.extFragmentShaderInterlock.fragmentShaderPixelInterlock
+     && m_features.extFragmentShaderInterlock.fragmentShaderSampleInterlock)
+      m_shaderOptions.flags.set(DxvkShaderCompileFlag::UseSampleInterlockForRov);
 
     // Set up float control feature flags
     if (m_properties.vk12.shaderSignedZeroInfNanPreserveFloat16)
