@@ -5961,6 +5961,11 @@ namespace dxvk {
       auto buffer = AllocInstanceDataBuffer(ShaderStage);
       auto slice = buffer->allocateStorage();
 
+      if (unlikely(!slice)) {
+        Logger::err("D3D11: Failed to allocate class instance buffer slice");
+        return;
+      }
+
       auto data = reinterpret_cast<D3D11InstanceData*>(slice->mapPtr());
 
       for (uint32_t i = 0u; i < D3D11ClassInstanceState::MaxInstances; i++)
