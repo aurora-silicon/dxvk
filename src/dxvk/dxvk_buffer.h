@@ -311,6 +311,14 @@ namespace dxvk {
     }
 
     /**
+     * \brief Retrieves monotonic storage version
+     * \returns Storage version incremented on each invalidation
+     */
+    uint32_t version() const {
+      return m_version;
+    }
+
+    /**
      * \brief Retrieves resource ID for barrier tracking
      * \returns Unique resource ID
      */

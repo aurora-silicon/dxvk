@@ -63,6 +63,7 @@ namespace dxvk {
     HANDLE_EXT(khrPresentId2);                     \
     HANDLE_EXT(khrPresentWait);                    \
     HANDLE_EXT(khrPresentWait2);                   \
+    HANDLE_EXT(khrPushDescriptor);                 \
     HANDLE_EXT(khrShaderFloatControls2);           \
     HANDLE_EXT(khrShaderSubgroupUniformControlFlow);\
     HANDLE_EXT(khrShaderUntypedPointers);          \
@@ -100,6 +101,7 @@ namespace dxvk {
     HANDLE_EXT(khrMaintenance7);                   \
     HANDLE_EXT(khrMaintenance9);                   \
     HANDLE_EXT(khrMaintenance10);                  \
+    HANDLE_EXT(khrPushDescriptor);                 \
     HANDLE_EXT(intelDeviceInfo);
 
 
@@ -556,6 +558,11 @@ namespace dxvk {
       if (!enableDescriptorBuffer)
         m_featuresSupported.extDescriptorBuffer.descriptorBuffer = VK_FALSE;
     }
+
+    // Push descriptors are only used on the legacy descriptor binding path
+    if (m_featuresSupported.extDescriptorHeap.descriptorHeap
+     || m_featuresSupported.extDescriptorBuffer.descriptorBuffer)
+      m_featuresSupported.khrPushDescriptor = VK_FALSE;
 
     // Disable unified layouts if disabled via config
     if (!instance.options().enableUnifiedImageLayout)
@@ -1098,6 +1105,9 @@ namespace dxvk {
       ENABLE_EXT_FEATURE(khrPresentId2, presentId2, false),
       ENABLE_EXT_FEATURE(khrPresentWait, presentWait, false),
       ENABLE_EXT_FEATURE(khrPresentWait2, presentWait2, false),
+
+      /* Push descriptors for lower descriptor churn on legacy binding path */
+      ENABLE_EXT(khrPushDescriptor, false),
 
       /* Used for shader compilation in addition to regular float_controls features */
       ENABLE_EXT_FEATURE(khrShaderFloatControls2, shaderFloatControls2, false),

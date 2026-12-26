@@ -7661,14 +7661,7 @@ namespace dxvk {
       m_cmd->cmdSetDescriptorBufferOffsetsEXT(DxvkCmdBuffer::ExecBuffer, &bindInfo);
     } else {
       VkDescriptorSet set = m_device->getSamplerDescriptorSet().set;
-
-      VkBindDescriptorSetsInfo bindInfo = { VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO };
-      bindInfo.stageFlags = layout->getShaderStageMask();
-      bindInfo.layout = layout->getPipelineLayout();
-      bindInfo.descriptorSetCount = 1u;
-      bindInfo.pDescriptorSets = &set;
-
-      m_cmd->cmdBindDescriptorSets(DxvkCmdBuffer::ExecBuffer, &bindInfo);
+      m_cmd->cmdBindSamplerSetTracked(BindPoint, layout, set);
     }
   }
 
@@ -7708,26 +7701,12 @@ namespace dxvk {
     uint32_t dirtySetMask = layout->getDirtySetMask(pipelineLayoutType, m_descriptorState);
 
     if (likely(dirtySetMask)) {
-      std::array<VkDescriptorSet, DxvkDescriptorSets::SetCount> sets = { };
-      m_descriptorPool->alloc(m_trackingId, pipelineLayout, dirtySetMask, sets.data());
+      auto populateSet = [&](auto buildCacheItems, const auto& range, uint32_t offset) {
+        constexpr bool BuildCache = decltype(buildCacheItems)::value;
 
-      uint32_t descriptorCount = 0;
-
-      for (auto setIndex : bit::BitMask(dirtySetMask)) {
-        auto range = layout->getAllDescriptorsInSet(pipelineLayoutType, setIndex);
-
-        for (uint32_t j = 0; j < range.bindingCount; j++) {
+        for (uint32_t j = 0u; j < range.bindingCount; j++) {
           const auto& binding = range.bindings[j];
-
-          if (!m_features.test(DxvkContextFeature::DescriptorTemplates)) {
-            auto& descriptorWrite = m_legacyDescriptors.writes[descriptorCount];
-            descriptorWrite.dstSet = sets[setIndex];
-            descriptorWrite.dstBinding = binding.getBinding();
-            descriptorWrite.dstArrayElement = binding.getArrayIndex();
-            descriptorWrite.descriptorType = binding.getDescriptorType();
-          }
-
-          auto& descriptorInfo = m_legacyDescriptors.infos[descriptorCount++];
+          auto& descriptorInfo = m_legacyDescriptors.infos[offset + j];
 
           if (binding.isUniformBuffer()) {
             const auto& slice = m_uniformBuffers[binding.getResourceIndex()];
@@ -7739,10 +7718,21 @@ namespace dxvk {
               descriptorInfo.buffer.range = bufferInfo.size;
 
               trackUniformBufferBinding<TrackBindings>(binding, slice);
+
+              if constexpr (BuildCache) {
+                m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeBuffer(
+                  slice.buffer()->cookie(), slice.buffer()->version(),
+                  binding.getDescriptorType(), descriptorInfo.buffer);
+              }
             } else {
               descriptorInfo.buffer.buffer = VK_NULL_HANDLE;
               descriptorInfo.buffer.offset = 0;
               descriptorInfo.buffer.range = VK_WHOLE_SIZE;
+
+              if constexpr (BuildCache) {
+                m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeBuffer(
+                  0u, 0u, binding.getDescriptorType(), descriptorInfo.buffer);
+              }
             }
           } else {
             switch (binding.getDescriptorType()) {
@@ -7758,20 +7748,42 @@ namespace dxvk {
                     descriptorInfo = descriptor->legacy;
 
                     trackImageViewBinding<TrackBindings, false>(binding, *res.imageView);
+
+                    if constexpr (BuildCache) {
+                      m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeImage(
+                        res.imageView->image()->cookie(), res.imageView->image()->version(),
+                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorInfo.image);
+                    }
                   } else if (m_device->config().enableImplicitResolves) {
                     auto view = m_implicitResolves.getResolveView(*res.imageView, m_trackingId);
                     descriptorInfo = view->getDescriptor(binding.getViewType())->legacy;
 
                     m_cmd->track(view->image(), DxvkAccess::Read);
+
+                    if constexpr (BuildCache) {
+                      m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeImage(
+                        view->image()->cookie(), view->image()->version(),
+                        VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorInfo.image);
+                    }
                   } else {
                     descriptorInfo.image.sampler = VK_NULL_HANDLE;
                     descriptorInfo.image.imageView = VK_NULL_HANDLE;
                     descriptorInfo.image.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+                    if constexpr (BuildCache) {
+                      m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeImage(
+                        0u, 0u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorInfo.image);
+                    }
                   }
                 } else {
                   descriptorInfo.image.sampler = VK_NULL_HANDLE;
                   descriptorInfo.image.imageView = VK_NULL_HANDLE;
                   descriptorInfo.image.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeImage(
+                      0u, 0u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, descriptorInfo.image);
+                  }
                 }
               } break;
 
@@ -7786,10 +7798,21 @@ namespace dxvk {
                   descriptorInfo = descriptor->legacy;
 
                   trackImageViewBinding<TrackBindings, true>(binding, *res.imageView);
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeImage(
+                      res.imageView->image()->cookie(), res.imageView->image()->version(),
+                      VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorInfo.image);
+                  }
                 } else {
                   descriptorInfo.image.sampler = VK_NULL_HANDLE;
                   descriptorInfo.image.imageView = VK_NULL_HANDLE;
                   descriptorInfo.image.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeImage(
+                      0u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, descriptorInfo.image);
+                  }
                 }
               } break;
 
@@ -7804,8 +7827,19 @@ namespace dxvk {
                   descriptorInfo = descriptor->legacy;
 
                   trackBufferViewBinding<TrackBindings, false>(binding, *res.bufferView);
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeTexelBuffer(
+                      res.bufferView->buffer()->cookie(), res.bufferView->buffer()->version(),
+                      VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, descriptorInfo.bufferView);
+                  }
                 } else {
                   descriptorInfo.bufferView = VK_NULL_HANDLE;
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeTexelBuffer(
+                      0u, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_NULL_HANDLE);
+                  }
                 }
               } break;
 
@@ -7820,8 +7854,19 @@ namespace dxvk {
                   descriptorInfo = descriptor->legacy;
 
                   trackBufferViewBinding<TrackBindings, true>(binding, *res.bufferView);
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeTexelBuffer(
+                      res.bufferView->buffer()->cookie(), res.bufferView->buffer()->version(),
+                      VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, descriptorInfo.bufferView);
+                  }
                 } else {
                   descriptorInfo.bufferView = VK_NULL_HANDLE;
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeTexelBuffer(
+                      0u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_NULL_HANDLE);
+                  }
                 }
               } break;
 
@@ -7836,10 +7881,21 @@ namespace dxvk {
                   descriptorInfo = descriptor->legacy;
 
                   trackBufferViewBinding<TrackBindings, false>(binding, *res.bufferView);
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeBuffer(
+                      res.bufferView->buffer()->cookie(), res.bufferView->buffer()->version(),
+                      VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptorInfo.buffer);
+                  }
                 } else {
                   descriptorInfo.buffer.buffer = VK_NULL_HANDLE;
                   descriptorInfo.buffer.offset = 0;
                   descriptorInfo.buffer.range = VK_WHOLE_SIZE;
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeBuffer(
+                      0u, 0u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, descriptorInfo.buffer);
+                  }
                 }
               } break;
 
@@ -7854,54 +7910,153 @@ namespace dxvk {
                   descriptorInfo = descriptor->legacy;
 
                   trackBufferViewBinding<TrackBindings, true>(binding, *res.bufferView);
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeBuffer(
+                      res.bufferView->buffer()->cookie(), res.bufferView->buffer()->version(),
+                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorInfo.buffer);
+                  }
                 } else {
                   descriptorInfo.buffer.buffer = VK_NULL_HANDLE;
                   descriptorInfo.buffer.offset = 0;
                   descriptorInfo.buffer.range = VK_WHOLE_SIZE;
+
+                  if constexpr (BuildCache) {
+                    m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem::makeBuffer(
+                      0u, 0u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, descriptorInfo.buffer);
+                  }
                 }
               } break;
 
               default:
-                /* nothing to do */;
+                if constexpr (BuildCache)
+                  m_legacyDescriptors.cacheItems[offset + j] = DxvkDescriptorCacheItem();
             }
           }
         }
+      };
 
-        if (m_features.test(DxvkContextFeature::DescriptorTemplates)) {
-          m_cmd->updateDescriptorSetWithTemplate(sets[setIndex],
-            pipelineLayout->getDescriptorSetLayout(setIndex)->getSetUpdateTemplate(),
-            m_legacyDescriptors.infos.data());
-          descriptorCount = 0;
+      uint32_t pushSetMask = pipelineLayout->getPushDescriptorSetMask();
+      uint32_t dirtyPushMask = dirtySetMask & pushSetMask;
+      uint32_t dirtyAllocMask = dirtySetMask & ~pushSetMask;
+
+      if (dirtyPushMask) {
+        for (auto setIndex : bit::BitMask(dirtyPushMask)) {
+          auto range = layout->getAllDescriptorsInSet(pipelineLayoutType, setIndex);
+          populateSet(std::false_type{}, range, 0u);
+
+          m_cmd->cmdPushDescriptorSetWithTemplateTracked(BindPoint,
+            pipelineLayout, setIndex, m_legacyDescriptors.infos.data());
         }
       }
 
-      // Update all descriptors in one go to avoid API call overhead
-      if (!m_features.test(DxvkContextFeature::DescriptorTemplates)) {
-        m_cmd->updateDescriptorSets(descriptorCount,
-          m_legacyDescriptors.writes.data());
+      if (dirtyAllocMask) {
+        std::array<VkDescriptorSet, DxvkDescriptorSets::SetCount> sets = { };
+        std::array<uint32_t, DxvkDescriptorSets::SetCount> setOffsets = { };
+        std::array<uint32_t, DxvkDescriptorSets::SetCount> setCounts = { };
+        std::array<uint64_t, DxvkDescriptorSets::SetCount> setHashes = { };
+
+        uint32_t descriptorCount = 0u;
+        uint32_t missSetMask = 0u;
+        uint32_t cacheableMissMask = 0u;
+
+        for (auto setIndex : bit::BitMask(dirtyAllocMask)) {
+          auto range = layout->getAllDescriptorsInSet(pipelineLayoutType, setIndex);
+          uint32_t offset = descriptorCount;
+          setOffsets[setIndex] = offset;
+          setCounts[setIndex] = range.bindingCount;
+          descriptorCount += range.bindingCount;
+
+          bool canCache = range.bindingCount > 0u
+            && range.bindingCount <= DxvkDescriptorSetCache::MaxCachedDescriptors;
+
+          if (canCache) {
+            populateSet(std::true_type{}, range, offset);
+
+            VkDescriptorSetLayout setLayout = pipelineLayout->getDescriptorSetLayout(setIndex)->getSetLayout();
+            uint64_t keyHash = DxvkDescriptorSetCache::computeHash(
+              setLayout, range.bindingCount, &m_legacyDescriptors.cacheItems[offset]);
+            setHashes[setIndex] = keyHash;
+
+            sets[setIndex] = m_descriptorPool->findCached(m_trackingId,
+              keyHash, setLayout, range.bindingCount, &m_legacyDescriptors.cacheItems[offset]);
+
+            if (!sets[setIndex]) {
+              missSetMask |= 1u << setIndex;
+              cacheableMissMask |= 1u << setIndex;
+            }
+          } else {
+            populateSet(std::false_type{}, range, offset);
+            missSetMask |= 1u << setIndex;
+          }
+        }
+
+        if (missSetMask) {
+          m_descriptorPool->alloc(m_trackingId, pipelineLayout, missSetMask, sets.data());
+
+          if (m_features.test(DxvkContextFeature::DescriptorTemplates)) {
+            for (auto setIndex : bit::BitMask(missSetMask)) {
+              m_cmd->updateDescriptorSetWithTemplate(sets[setIndex],
+                pipelineLayout->getDescriptorSetLayout(setIndex)->getSetUpdateTemplate(),
+                &m_legacyDescriptors.infos[setOffsets[setIndex]]);
+            }
+          } else {
+            uint32_t writeCount = 0u;
+
+            for (auto setIndex : bit::BitMask(missSetMask)) {
+              auto range = layout->getAllDescriptorsInSet(pipelineLayoutType, setIndex);
+              uint32_t offset = setOffsets[setIndex];
+
+              for (uint32_t j = 0u; j < range.bindingCount; j++) {
+                const auto& binding = range.bindings[j];
+                const auto& info = m_legacyDescriptors.infos[offset + j];
+                auto& descriptorWrite = m_legacyDescriptors.writes[writeCount++];
+                descriptorWrite.dstSet = sets[setIndex];
+                descriptorWrite.dstBinding = binding.getBinding();
+                descriptorWrite.dstArrayElement = binding.getArrayIndex();
+                descriptorWrite.descriptorType = binding.getDescriptorType();
+                descriptorWrite.pImageInfo = &info.image;
+                descriptorWrite.pBufferInfo = &info.buffer;
+                descriptorWrite.pTexelBufferView = &info.bufferView;
+              }
+            }
+
+            if (writeCount) {
+              m_cmd->updateDescriptorSets(writeCount,
+                m_legacyDescriptors.writes.data());
+            }
+          }
+
+          for (auto setIndex : bit::BitMask(cacheableMissMask)) {
+            m_descriptorPool->insertCached(setHashes[setIndex],
+              pipelineLayout->getDescriptorSetLayout(setIndex)->getSetLayout(),
+              setCounts[setIndex], &m_legacyDescriptors.cacheItems[setOffsets[setIndex]],
+              sets[setIndex]);
+          }
+        }
+
+        uint32_t bindSetMask = 0u;
+
+        for (auto setIndex : bit::BitMask(dirtyAllocMask)) {
+          if (!m_cmd->isDescriptorSetBound(BindPoint, pipelineLayout, setIndex, sets[setIndex]))
+            bindSetMask |= 1u << setIndex;
+        }
+
+        while (bindSetMask) {
+          // Bind consecutive descriptor set ranges at once.
+          uint32_t first = bit::bsf(bindSetMask);
+
+          // Add the lowest set bit to the mask and count the number of
+          // additional zeroes we created to get the final set count
+          uint32_t countMask = bindSetMask + (bindSetMask & -bindSetMask);
+          uint32_t count = bit::bsf(countMask) - first;
+
+          m_cmd->cmdBindDescriptorSetsTracked(BindPoint,
+            pipelineLayout, first, count, &sets[first]);
+
+          bindSetMask &= countMask;
+        }
       }
-
-      do {
-        // Similarly, bind consecutive descriptor set ranges at once.
-        uint32_t first = bit::bsf(dirtySetMask);
-
-        // Add the lowest set bit to the mask and count the number of
-        // additional zeroes we created to get the final set count
-        uint32_t countMask = dirtySetMask + (dirtySetMask & -dirtySetMask);
-        uint32_t count = bit::bsf(countMask) - first;
-
-        // Global sampler set will always be bound to index 0
-        VkBindDescriptorSetsInfo bindInfo = { VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO };
-        bindInfo.stageFlags = pipelineLayout->getShaderStageMask();
-        bindInfo.layout = pipelineLayout->getPipelineLayout();
-        bindInfo.firstSet = first + baseSetIndex;
-        bindInfo.descriptorSetCount = count;
-        bindInfo.pDescriptorSets = &sets[first];
-
-        m_cmd->cmdBindDescriptorSets(DxvkCmdBuffer::ExecBuffer, &bindInfo);
-
-        dirtySetMask &= countMask;
-      } while (dirtySetMask);
     }
 
     if (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS
@@ -8825,7 +8980,7 @@ namespace dxvk {
       pushConstants.size = pushInfo.data.size;
       pushConstants.pValues = pushInfo.data.address;
 
-      m_cmd->cmdPushConstants(DxvkCmdBuffer::ExecBuffer, &pushConstants);
+      m_cmd->cmdPushConstants(DxvkCmdBuffer::ExecBuffer, &pushConstants, layout);
     }
   }
 
@@ -9949,6 +10104,7 @@ namespace dxvk {
           uint32_t                  bindingCount) {
     m_legacyDescriptors.infos.resize(bindingCount);
     m_legacyDescriptors.writes.resize(bindingCount);
+    m_legacyDescriptors.cacheItems.resize(bindingCount);
 
     for (uint32_t i = 0; i < bindingCount; i++) {
       auto& info = m_legacyDescriptors.infos[i];
