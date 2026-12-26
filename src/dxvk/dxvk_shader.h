@@ -63,6 +63,9 @@ namespace dxvk {
     SemanticIo                  = 12u,
     /// Whether to explicitly use BDA for fully-bound constant buffers.
     LowerInBoundsCbvToBda       = 13u,
+    /// Whether to emit sample-granularity interlocks for ROV locks when
+    /// pixel-granularity interlocks are unavailable.
+    UseSampleInterlockForRov    = 14u,
   };
 
   using DxvkShaderCompileFlags = Flags<DxvkShaderCompileFlag>;

@@ -227,9 +227,11 @@ namespace dxvk {
      || !(formatFeatures.optimal & VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT))
       return false;
 
-    // Large formats may exceed available LDS size. Overestimate usage a little.
-    uint32_t ldsSize = (1u << (MipCount + MipCount)) * std::max<uint32_t>(1u,
+    // Large formats may exceed available LDS size (g_pixels + two counters).
+    constexpr uint32_t LdsExtent = (1u << MipCount) - 1u;
+    uint32_t formatDwords = std::max<uint32_t>(1u,
       lookupFormatInfo(viewFormat)->elementSize / sizeof(uint32_t));
+    uint32_t ldsSize = (LdsExtent * LdsExtent * formatDwords + 2u) * sizeof(uint32_t);
 
     if (ldsSize > m_device->properties().core.properties.limits.maxComputeSharedMemorySize)
       return false;

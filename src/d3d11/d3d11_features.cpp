@@ -81,7 +81,8 @@ namespace dxvk {
       m_d3d11Options2.MapOnDefaultTextures                = TRUE;
 
     if (FeatureLevel >= D3D_FEATURE_LEVEL_11_1) {
-      m_d3d11Options2.ROVsSupported                       = features.extFragmentShaderInterlock.fragmentShaderPixelInterlock;
+      m_d3d11Options2.ROVsSupported                       = features.extFragmentShaderInterlock.fragmentShaderPixelInterlock
+                                                         || features.extFragmentShaderInterlock.fragmentShaderSampleInterlock;
       m_d3d11Options2.PSSpecifiedStencilRefSupported      = features.extShaderStencilExport;
     }
 
