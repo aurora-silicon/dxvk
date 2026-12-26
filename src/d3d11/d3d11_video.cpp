@@ -1527,6 +1527,11 @@ namespace dxvk {
       }
 
       Rc<DxvkResourceAllocation> uboSlice = m_ubo->allocateStorage();
+      if (unlikely(!uboSlice)) {
+        Logger::err("D3D11: Failed to allocate video processor UBO slice");
+        return;
+      }
+
       memcpy(uboSlice->mapPtr(), &uboData, sizeof(uboData));
 
       DxvkViewport vp = { viewport, scissor };

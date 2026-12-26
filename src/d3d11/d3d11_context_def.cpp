@@ -282,6 +282,12 @@ namespace dxvk {
     }
 
     auto bufferSlice = pBuffer->AllocSlice(&m_allocationCache);
+    if (unlikely(!bufferSlice)) {
+      Logger::err("D3D11: Failed to allocate buffer slice for deferred Map");
+      pMappedResource->pData = nullptr;
+      return E_OUTOFMEMORY;
+    }
+
     pMappedResource->pData        = bufferSlice->mapPtr();
     pMappedResource->RowPitch     = pBuffer->Desc()->ByteWidth;
     pMappedResource->DepthPitch   = pBuffer->Desc()->ByteWidth;
@@ -320,6 +326,12 @@ namespace dxvk {
 
     if (pTexture->GetMapMode() == D3D11_COMMON_TEXTURE_MAP_MODE_DIRECT) {
       auto storage = pTexture->AllocStorage();
+      if (unlikely(!storage)) {
+        Logger::err("D3D11: Failed to allocate image storage for deferred Map");
+        pMappedResource->pData = nullptr;
+        return E_OUTOFMEMORY;
+      }
+
       auto mapPtr = storage->mapPtr();
 
       EmitCs([
@@ -364,10 +376,10 @@ namespace dxvk {
       mapPtr = FindMapEntry(pDstBuffer->GetCookie()).pData;
 
     if (likely(!mapPtr)) {
-      // The caller validates the map mode, so we can
-      // safely ignore the MapBuffer return value here
-      D3D11_MAPPED_SUBRESOURCE mapInfo;
-      MapBuffer(pDstBuffer, &mapInfo);
+      D3D11_MAPPED_SUBRESOURCE mapInfo = { };
+      if (FAILED(MapBuffer(pDstBuffer, &mapInfo)) || unlikely(!mapInfo.pData))
+        return;
+
       AddMapEntry(pDstBuffer->GetCookie(), mapInfo);
       mapPtr = mapInfo.pData;
     }

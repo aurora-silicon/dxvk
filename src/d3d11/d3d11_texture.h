@@ -216,10 +216,10 @@ namespace dxvk {
      */
     void NotifyMap(UINT Subresource, D3D11_MAP MapType) {
       if (likely(Subresource < m_mapInfo.size())) {
-        m_mapInfo[Subresource].mapType = uint32_t(MapType);
-
         if (m_mapMode == D3D11_COMMON_TEXTURE_MAP_MODE_DYNAMIC)
           CreateMappedBuffer(Subresource);
+
+        m_mapInfo[Subresource].mapType = uint32_t(MapType);
       }
     }
 
@@ -271,7 +271,10 @@ namespace dxvk {
     Rc<DxvkResourceAllocation> DiscardSlice(UINT Subresource) {
       if (Subresource < m_buffers.size()) {
         Rc<DxvkResourceAllocation> slice = m_buffers[Subresource].buffer->allocateStorage();
-        m_buffers[Subresource].slice = slice;
+
+        if (likely(slice != nullptr))
+          m_buffers[Subresource].slice = slice;
+
         return slice;
       } else {
         return nullptr;
@@ -358,7 +361,10 @@ namespace dxvk {
      */
     Rc<DxvkResourceAllocation> DiscardStorage() {
       auto storage = m_image->allocateStorage();
-      m_mapPtr = storage->mapPtr();
+
+      if (likely(storage != nullptr))
+        m_mapPtr = storage->mapPtr();
+
       return storage;
     }
 
