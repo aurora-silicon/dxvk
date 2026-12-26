@@ -9286,6 +9286,11 @@ namespace dxvk {
             case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
               if (slot.bufferView) {
                 if (checkEverything || slot.bufferView->buffer()->hasGfxStores()) {
+                  if constexpr (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                    if (checkEverything)
+                      slot.bufferView->buffer()->trackGfxStores();
+                  }
+
                   requiresBarrier = requiresBarrier || checkBufferViewBarrier<BindPoint>(
                     slot.bufferView, binding.getAccess(), binding.getAccessOp());
                 } else {
@@ -9297,6 +9302,11 @@ namespace dxvk {
             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
               if (slot.imageView) {
                 if (checkEverything || slot.imageView->hasGfxStores()) {
+                  if constexpr (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                    if (checkEverything)
+                      slot.imageView->image()->trackGfxStores();
+                  }
+
                   requiresBarrier = requiresBarrier || checkImageViewBarrier<BindPoint>(
                     slot.imageView, binding.getAccess(), binding.getAccessOp());
                 } else {
@@ -9310,14 +9320,14 @@ namespace dxvk {
           }
 
           // On compute, we may exit immediately since no additional tracking is required.
-          if (checkEverything && requiresBarrier)
-            return true;
+          if constexpr (BindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+            if (requiresBarrier)
+              return true;
+          }
         }
 
         // Once we've processed all written resources, we can exit on graphics as well.
-        // If we ever transition an unsynchronized pass to a synchronized pass, we will
-        // have to issue a barrier since we may have skipped per-resource store tracking.
-        if (!checkEverything && requiresBarrier)
+        if (requiresBarrier)
           return true;
       }
     }
