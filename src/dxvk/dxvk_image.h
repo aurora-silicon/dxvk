@@ -890,6 +890,14 @@ namespace dxvk {
     }
 
     /**
+     * \brief Retrieves monotonic storage/view version
+     * \returns Version incremented on storage relocation or view invalidation
+     */
+    uint32_t version() const {
+      return m_version;
+    }
+
+    /**
      * \brief Checks whether a direct present hook is attached
      * \returns \c true if a direct present target is registered
      */

@@ -739,7 +739,118 @@ namespace dxvk {
     void cmdBindDescriptorSets(
             DxvkCmdBuffer             cmdBuffer,
       const VkBindDescriptorSetsInfo* info) {
+      if (cmdBuffer == DxvkCmdBuffer::ExecBuffer)
+        invalidateBoundDescriptors(info->stageFlags);
+
       m_vkd->vkCmdBindDescriptorSets2KHR(getCmdBuffer(cmdBuffer), info);
+    }
+
+
+    void cmdPushDescriptorSetWithTemplate(
+            DxvkCmdBuffer             cmdBuffer,
+      const VkPushDescriptorSetWithTemplateInfo* info) {
+      if (cmdBuffer == DxvkCmdBuffer::ExecBuffer)
+        resetBoundDescriptors();
+
+      m_vkd->vkCmdPushDescriptorSetWithTemplate2KHR(getCmdBuffer(cmdBuffer), info);
+    }
+
+
+    bool isDescriptorSetBound(
+            VkPipelineBindPoint       bindPoint,
+      const DxvkPipelineLayout*       layout,
+            uint32_t                  setIndex,
+            VkDescriptorSet           set) const {
+      if (!set)
+        return false;
+
+      const auto& state = getBoundDescriptorState(bindPoint);
+      return state.layout != nullptr
+          && state.sets[setIndex] == set
+          && state.layout->isCompatibleForSet(layout, setIndex);
+    }
+
+
+    void cmdBindSamplerSetTracked(
+            VkPipelineBindPoint       bindPoint,
+      const DxvkPipelineLayout*       layout,
+            VkDescriptorSet           samplerSet) {
+      auto& state = getBoundDescriptorState(bindPoint);
+
+      if (state.layout
+       && state.samplerSet == samplerSet
+       && state.layout->usesSamplerHeap()
+       && state.layout->hasCompatiblePushConstants(layout))
+        return;
+
+      VkBindDescriptorSetsInfo bindInfo = { VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO };
+      bindInfo.stageFlags = layout->getShaderStageMask();
+      bindInfo.layout = layout->getPipelineLayout();
+      bindInfo.firstSet = 0u;
+      bindInfo.descriptorSetCount = 1u;
+      bindInfo.pDescriptorSets = &samplerSet;
+
+      m_vkd->vkCmdBindDescriptorSets2KHR(getCmdBuffer(), &bindInfo);
+
+      if (!state.layout
+       || !state.layout->usesSamplerHeap()
+       || !state.layout->hasCompatiblePushConstants(layout)) {
+        state.sets.fill(VK_NULL_HANDLE);
+      } else {
+        for (uint32_t k = 0u; k < state.sets.size(); k++) {
+          if (state.sets[k] && !state.layout->isCompatibleForSet(layout, k))
+            state.sets[k] = VK_NULL_HANDLE;
+        }
+      }
+
+      state.layout = layout;
+      state.samplerSet = samplerSet;
+    }
+
+
+    void cmdBindDescriptorSetsTracked(
+            VkPipelineBindPoint       bindPoint,
+      const DxvkPipelineLayout*       layout,
+            uint32_t                  firstSetIndex,
+            uint32_t                  setCount,
+      const VkDescriptorSet*          sets) {
+      uint32_t baseSetIndex = uint32_t(layout->usesSamplerHeap());
+
+      VkBindDescriptorSetsInfo bindInfo = { VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO };
+      bindInfo.stageFlags = layout->getShaderStageMask();
+      bindInfo.layout = layout->getPipelineLayout();
+      bindInfo.firstSet = firstSetIndex + baseSetIndex;
+      bindInfo.descriptorSetCount = setCount;
+      bindInfo.pDescriptorSets = sets;
+
+      m_vkd->vkCmdBindDescriptorSets2KHR(getCmdBuffer(), &bindInfo);
+
+      auto& state = getBoundDescriptorState(bindPoint);
+      updateBoundDescriptorsForRange(state, layout, firstSetIndex, setCount);
+
+      for (uint32_t i = 0u; i < setCount; i++)
+        state.sets[firstSetIndex + i] = sets[i];
+    }
+
+
+    void cmdPushDescriptorSetWithTemplateTracked(
+            VkPipelineBindPoint       bindPoint,
+      const DxvkPipelineLayout*       layout,
+            uint32_t                  setIndex,
+      const void*                     data) {
+      uint32_t baseSetIndex = uint32_t(layout->usesSamplerHeap());
+
+      VkPushDescriptorSetWithTemplateInfo pushInfo = { VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO };
+      pushInfo.descriptorUpdateTemplate = layout->getPushDescriptorUpdateTemplate();
+      pushInfo.layout = layout->getPipelineLayout();
+      pushInfo.set = setIndex + baseSetIndex;
+      pushInfo.pData = data;
+
+      m_vkd->vkCmdPushDescriptorSetWithTemplate2KHR(getCmdBuffer(), &pushInfo);
+
+      auto& state = getBoundDescriptorState(bindPoint);
+      updateBoundDescriptorsForRange(state, layout, setIndex, 1u);
+      state.sets[setIndex] = VK_NULL_HANDLE;
     }
 
 
@@ -1143,7 +1254,18 @@ namespace dxvk {
 
     void cmdPushConstants(
             DxvkCmdBuffer           cmdBuffer,
-      const VkPushConstantsInfo*    info) {
+      const VkPushConstantsInfo*    info,
+      const DxvkPipelineLayout*     layout = nullptr) {
+      if (cmdBuffer == DxvkCmdBuffer::ExecBuffer) {
+        for (auto& state : m_boundDescriptors) {
+          if (state.layout
+           && (!layout
+             ? state.layout->getPipelineLayout() != info->layout
+             : !state.layout->hasCompatiblePushConstants(layout)))
+            state.reset();
+        }
+      }
+
       m_vkd->vkCmdPushConstants2KHR(getCmdBuffer(cmdBuffer), info);
     }
 
@@ -1527,7 +1649,76 @@ namespace dxvk {
 
     bool m_descriptorHeapInvalidated = false;
 
+    struct BoundDescriptorState {
+      const DxvkPipelineLayout* layout = nullptr;
+      VkDescriptorSet samplerSet = VK_NULL_HANDLE;
+      std::array<VkDescriptorSet, DxvkDescriptorSets::SetCount> sets = { };
+
+      void reset() {
+        layout = nullptr;
+        samplerSet = VK_NULL_HANDLE;
+        sets.fill(VK_NULL_HANDLE);
+      }
+    };
+
+    std::array<BoundDescriptorState, 2u> m_boundDescriptors = { };
+
     std::array<int32_t, uint32_t(DxvkCmdBuffer::Count)> m_checkpointIds = {};
+
+    static uint32_t getBindPointIndex(VkPipelineBindPoint bindPoint) {
+      return bindPoint == VK_PIPELINE_BIND_POINT_COMPUTE ? 1u : 0u;
+    }
+
+    BoundDescriptorState& getBoundDescriptorState(VkPipelineBindPoint bindPoint) {
+      return m_boundDescriptors[getBindPointIndex(bindPoint)];
+    }
+
+    const BoundDescriptorState& getBoundDescriptorState(VkPipelineBindPoint bindPoint) const {
+      return m_boundDescriptors[getBindPointIndex(bindPoint)];
+    }
+
+    void resetBoundDescriptors() {
+      m_boundDescriptors[0u].reset();
+      m_boundDescriptors[1u].reset();
+    }
+
+    void invalidateBoundDescriptors(VkShaderStageFlags stageFlags) {
+      if (!stageFlags) {
+        resetBoundDescriptors();
+        return;
+      }
+
+      if (stageFlags & VK_SHADER_STAGE_ALL_GRAPHICS)
+        m_boundDescriptors[0u].reset();
+
+      if (stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+        m_boundDescriptors[1u].reset();
+    }
+
+    static void updateBoundDescriptorsForRange(
+            BoundDescriptorState&     state,
+      const DxvkPipelineLayout*       layout,
+            uint32_t                  firstSetIndex,
+            uint32_t                  setCount) {
+      if (!state.layout
+       || !state.layout->hasCompatiblePushConstants(layout)
+       || state.layout->usesSamplerHeap() != layout->usesSamplerHeap()) {
+        state.samplerSet = VK_NULL_HANDLE;
+        state.sets.fill(VK_NULL_HANDLE);
+      } else {
+        uint32_t endSetIndex = firstSetIndex + setCount;
+
+        for (uint32_t k = 0u; k < state.sets.size(); k++) {
+          if (k >= firstSetIndex && k < endSetIndex)
+            continue;
+
+          if (state.sets[k] && !state.layout->isCompatibleForSet(layout, k))
+            state.sets[k] = VK_NULL_HANDLE;
+        }
+      }
+
+      state.layout = layout;
+    }
 
     force_inline VkCommandBuffer getCmdBuffer() const {
       // Allocation logic will always provide an execution buffer

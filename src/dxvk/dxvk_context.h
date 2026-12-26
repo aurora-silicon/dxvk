@@ -1461,8 +1461,9 @@ namespace dxvk {
     std::array<DxvkDeferredResolve, MaxNumRenderTargets + 1u> m_deferredResolves = { };
 
     struct {
-      std::vector<VkWriteDescriptorSet> writes;
-      std::vector<DxvkLegacyDescriptor> infos;
+      std::vector<VkWriteDescriptorSet>    writes;
+      std::vector<DxvkLegacyDescriptor>    infos;
+      std::vector<DxvkDescriptorCacheItem> cacheItems;
     } m_legacyDescriptors;
 
     std::array<Rc<DxvkSampler>, MaxNumSamplerSlots> m_samplers;

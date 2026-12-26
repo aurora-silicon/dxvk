@@ -277,6 +277,10 @@ namespace dxvk {
         setLayoutKey.add(bindings[i]);
       }
 
+      if (canUsePushDescriptors()
+       && setLayoutKey.canUsePushDescriptor(m_properties.khrPushDescriptor.maxPushDescriptors))
+        setLayoutKey.setPushDescriptor(true);
+
       const auto* layout = m_objects.pipelineManager().createDescriptorSetLayout(setLayoutKey);
       key.setDescriptorSetLayouts(1, &layout);
     }
@@ -889,6 +893,8 @@ namespace dxvk {
       descriptorModel = "Descriptor heap";
     else if (canUseDescriptorBuffer())
       descriptorModel = "Descriptor buffer";
+    else if (canUsePushDescriptors())
+      descriptorModel = "Legacy (push descriptors)";
 
     Logger::info(str::format("Binding model: ", descriptorModel));
   }

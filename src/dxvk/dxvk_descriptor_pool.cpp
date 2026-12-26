@@ -21,6 +21,35 @@ namespace dxvk {
   }
 
 
+  VkDescriptorSet DxvkDescriptorPool::findCached(
+          uint64_t                      trackingId,
+          uint64_t                      keyHash,
+          VkDescriptorSetLayout         layout,
+          uint32_t                      itemCount,
+    const DxvkDescriptorCacheItem*      items) {
+    if (unlikely(!m_pool.second.pool))
+      return VK_NULL_HANDLE;
+
+    VkDescriptorSet set = m_setCache.find(keyHash, layout, itemCount, items);
+
+    if (set)
+      m_pool.second.trackingId = std::max(m_pool.second.trackingId, trackingId);
+
+    return set;
+  }
+
+
+  void DxvkDescriptorPool::insertCached(
+          uint64_t                      keyHash,
+          VkDescriptorSetLayout         layout,
+          uint32_t                      itemCount,
+    const DxvkDescriptorCacheItem*      items,
+          VkDescriptorSet               set) {
+    if (likely(m_pool.second.pool))
+      m_setCache.insert(keyHash, layout, itemCount, items, set);
+  }
+
+
   void DxvkDescriptorPool::alloc(
           uint64_t                  trackingId,
     const DxvkPipelineLayout*       layout,
@@ -101,7 +130,7 @@ namespace dxvk {
         throw DxvkError(str::format("Failed to allocate descriptor set: ", vr));
     }
 
-    m_pool.second.trackingId = trackingId;
+    m_pool.second.trackingId = std::max(m_pool.second.trackingId, trackingId);
     m_setsAllocated += setCount;
   }
 
@@ -141,6 +170,8 @@ namespace dxvk {
 
 
   std::pair<size_t, DxvkDescriptorPool::DescriptorPool> DxvkDescriptorPool::getNextPool() {
+    m_setCache.reset();
+
     std::lock_guard lock(m_mutex);
 
     // Commit current pool and mark as in flight
@@ -152,6 +183,7 @@ namespace dxvk {
     // Find available pool that's not in use
     for (size_t i = 0u; i < m_pools.size(); i++) {
       if (m_pools[i].status == Status::Reset) {
+        m_pools[i].trackingId = 0u;
         m_pools[i].status = Status::InUse;
         return std::make_pair(i, m_pools[i]);
       }
@@ -174,15 +206,15 @@ namespace dxvk {
     // Samplers and uniform buffers may be special on some implementations
     // so we should allocate space for a reasonable number of both, but
     // assume that all other descriptor types share pool memory.
-    constexpr static uint32_t MaxSets = 1024u;
+    constexpr static uint32_t MaxSets = 4096u;
 
     static const std::array<VkDescriptorPoolSize, 7u> pools = {{
-      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          MaxSets / 2   },
-      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          MaxSets / 4   },
-      { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   MaxSets / 2   },
-      { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,   MaxSets / 4   },
+      { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,          MaxSets * 6   },
+      { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,          MaxSets / 2   },
+      { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,   MaxSets       },
+      { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,   MaxSets / 2   },
       { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,         MaxSets * 2   },
-      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         MaxSets / 2   },
+      { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,         MaxSets       },
       { VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT,       MaxSets / 64  },
     }};
 

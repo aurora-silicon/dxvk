@@ -939,6 +939,30 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries whether this layout uses push descriptors
+     * \returns \c true if this is a push descriptor set layout
+     */
+    bool isPushDescriptor() const {
+      return m_isPushDescriptor;
+    }
+
+    /**
+     * \brief Sets whether this layout uses push descriptors
+     * \param [in] enable Push descriptor flag
+     */
+    void setPushDescriptor(bool enable) {
+      m_isPushDescriptor = enable;
+    }
+
+    /**
+     * \brief Checks whether this layout can be created as a push descriptor set
+     *
+     * \param [in] maxPushDescriptors Device push descriptor limit
+     * \returns \c true if all bindings are valid for push descriptors and within limits
+     */
+    bool canUsePushDescriptor(uint32_t maxPushDescriptors) const;
+
+    /**
      * \brief Adds a binding to the key
      *
      * Useful to construct set layouts on the fly.
@@ -964,6 +988,7 @@ namespace dxvk {
   private:
 
     small_vector<DxvkDescriptorSetLayoutBinding, 32> m_bindings;
+    bool m_isPushDescriptor = false;
 
   };
 
@@ -1020,6 +1045,22 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether this set layout uses push descriptors
+     * \returns \c true for push descriptor set layouts
+     */
+    bool isPushDescriptor() const {
+      return m_isPushDescriptor;
+    }
+
+    /**
+     * \brief Queries template entries used to build push update templates
+     * \returns Template entry list
+     */
+    const small_vector<VkDescriptorUpdateTemplateEntry, 32>& getPushTemplateEntries() const {
+      return m_legacy.pushTemplateEntries;
+    }
+
+    /**
      * \brief Queries allocation size for the set
      * \returns Space required in descriptor heap
      */
@@ -1057,10 +1098,12 @@ namespace dxvk {
 
     DxvkDevice*                   m_device;
     uint32_t                      m_bindingCount = 0u;
+    bool                          m_isPushDescriptor = false;
 
     struct {
       VkDescriptorSetLayout       layout          = VK_NULL_HANDLE;
       VkDescriptorUpdateTemplate  updateTemplate  = VK_NULL_HANDLE;
+      small_vector<VkDescriptorUpdateTemplateEntry, 32> pushTemplateEntries;
     } m_legacy;
 
     struct {
@@ -1411,6 +1454,73 @@ namespace dxvk {
     }
 
     /**
+     * \brief Queries bitmask of logical set indices backed by push descriptors
+     * \returns Bitmask with at most one set bit, or 0
+     */
+    uint32_t getPushDescriptorSetMask() const {
+      return m_legacy.pushSetMask;
+    }
+
+    /**
+     * \brief Queries push descriptor update template
+     * \returns Push descriptor update template, or \c VK_NULL_HANDLE
+     */
+    VkDescriptorUpdateTemplate getPushDescriptorUpdateTemplate() const {
+      return m_legacy.pushUpdateTemplate;
+    }
+
+    /**
+     * \brief Checks whether push constant ranges match another layout
+     *
+     * \param [in] other Other pipeline layout
+     * \returns \c true if push constant definitions are identical
+     */
+    bool hasCompatiblePushConstants(const DxvkPipelineLayout* other) const {
+      if (this == other)
+        return true;
+
+      if (!other)
+        return false;
+
+      uint32_t sizeA = m_pushData.mergedBlock.getSize();
+      uint32_t sizeB = other->m_pushData.mergedBlock.getSize();
+
+      if (sizeA != sizeB)
+        return false;
+
+      return sizeA == 0u
+          || m_pushData.mergedBlock.getStageMask() == other->m_pushData.mergedBlock.getStageMask();
+    }
+
+    /**
+     * \brief Checks pipeline layout compatibility up to a logical set index
+     *
+     * Verifies identical push constant ranges, sampler heap set presence,
+     * and descriptor set layouts for all sets \c 0..setIndex per Vulkan
+     * pipeline layout compatibility rules.
+     * \param [in] other Other pipeline layout
+     * \param [in] setIndex Logical set index (before sampler heap offset)
+     * \returns \c true if compatibly defined through \c setIndex
+     */
+    bool isCompatibleForSet(const DxvkPipelineLayout* other, uint32_t setIndex) const {
+      if (this == other)
+        return true;
+
+      if (!other || !hasCompatiblePushConstants(other))
+        return false;
+
+      if (usesSamplerHeap() != other->usesSamplerHeap())
+        return false;
+
+      for (uint32_t i = 0u; i <= setIndex; i++) {
+        if (!m_setLayouts[i] || m_setLayouts[i] != other->m_setLayouts[i])
+          return false;
+      }
+
+      return true;
+    }
+
+    /**
      * \brief Checks whether the pipeline layout uses the sampler heap
      *
      * Affects the pipeline layout as well as resource binding.
@@ -1551,7 +1661,9 @@ namespace dxvk {
     };
 
     struct {
-      VkPipelineLayout  layout = VK_NULL_HANDLE;
+      VkPipelineLayout            layout              = VK_NULL_HANDLE;
+      VkDescriptorUpdateTemplate  pushUpdateTemplate  = VK_NULL_HANDLE;
+      uint32_t                    pushSetMask         = 0u;
     } m_legacy;
 
     struct {
@@ -2159,6 +2271,7 @@ namespace dxvk {
     small_vector<const DxvkDescriptorSetLayout*, MaxSets>
     buildDescriptorSetLayouts(
             DxvkPipelineLayoutType      type,
+            DxvkDevice*                 device,
             DxvkPipelineLayoutFlags     flags,
       const SetInfos&                   setInfos,
       const DxvkPipelineLayoutBuilder&  builder,

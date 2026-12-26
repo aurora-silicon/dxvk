@@ -338,6 +338,18 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether push descriptors can be used on the legacy path
+     * \returns \c true if push descriptors are supported and enabled.
+     */
+    bool canUsePushDescriptors() const {
+      return !canUseDescriptorHeap()
+          && !canUseDescriptorBuffer()
+          && m_features.khrPushDescriptor
+          && m_properties.khrPushDescriptor.maxPushDescriptors > 0u
+          && m_vkd->vkCmdPushDescriptorSetWithTemplate2KHR != nullptr;
+    }
+
+    /**
      * \brief Checks whether CUDA interop is enabled
      *
      * Relevant for descriptor heap usage since CUDA interop still

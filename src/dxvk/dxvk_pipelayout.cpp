@@ -26,8 +26,40 @@ namespace dxvk {
   }
 
 
+  bool DxvkDescriptorSetLayoutKey::canUsePushDescriptor(uint32_t maxPushDescriptors) const {
+    if (!maxPushDescriptors || m_bindings.empty())
+      return false;
+
+    uint32_t descriptorCount = 0u;
+
+    for (const auto& binding : m_bindings) {
+      switch (binding.getDescriptorType()) {
+        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+        case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+        case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+        case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+          break;
+
+        default:
+          return false;
+      }
+
+      if (binding.getDescriptorCount() > maxPushDescriptors - descriptorCount)
+        return false;
+
+      descriptorCount += binding.getDescriptorCount();
+    }
+
+    return descriptorCount > 0u;
+  }
+
+
   bool DxvkDescriptorSetLayoutKey::eq(const DxvkDescriptorSetLayoutKey& other) const {
-    bool eq = m_bindings.size() == other.m_bindings.size();
+    bool eq = m_isPushDescriptor == other.m_isPushDescriptor
+           && m_bindings.size() == other.m_bindings.size();
 
     for (size_t i = 0; i < m_bindings.size() && eq; i++)
       eq = m_bindings[i].eq(other.m_bindings[i]);
@@ -38,6 +70,7 @@ namespace dxvk {
 
   size_t DxvkDescriptorSetLayoutKey::hash() const {
     DxvkHashState hash;
+    hash.add(uint32_t(m_isPushDescriptor));
 
     for (size_t i = 0; i < m_bindings.size(); i++)
       hash.add(m_bindings[i].hash());
@@ -49,7 +82,9 @@ namespace dxvk {
   DxvkDescriptorSetLayout::DxvkDescriptorSetLayout(
           DxvkDevice*                 device,
     const DxvkDescriptorSetLayoutKey& key)
-  : m_device(device), m_bindingCount(key.getBindingCount()) {
+  : m_device(device),
+    m_bindingCount(key.getBindingCount()),
+    m_isPushDescriptor(key.isPushDescriptor()) {
     if (device->canUseDescriptorHeap()) {
       initDescriptorHeapLayout(key);
     } else {
@@ -113,19 +148,25 @@ namespace dxvk {
 
     if (m_device->canUseDescriptorBuffer())
       layoutInfo.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+    else if (m_isPushDescriptor)
+      layoutInfo.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT;
 
     if (vk->vkCreateDescriptorSetLayout(vk->device(), &layoutInfo, nullptr, &m_legacy.layout))
       throw DxvkError("DxvkDescriptorSetLayout: Failed to create descriptor set layout");
 
     if (layoutInfo.bindingCount && !m_device->canUseDescriptorBuffer()) {
-      VkDescriptorUpdateTemplateCreateInfo templateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO };
-      templateInfo.descriptorUpdateEntryCount = templateInfos.size();
-      templateInfo.pDescriptorUpdateEntries = templateInfos.data();
-      templateInfo.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
-      templateInfo.descriptorSetLayout = m_legacy.layout;
+      if (m_isPushDescriptor) {
+        m_legacy.pushTemplateEntries = std::move(templateInfos);
+      } else {
+        VkDescriptorUpdateTemplateCreateInfo templateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO };
+        templateInfo.descriptorUpdateEntryCount = templateInfos.size();
+        templateInfo.pDescriptorUpdateEntries = templateInfos.data();
+        templateInfo.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET;
+        templateInfo.descriptorSetLayout = m_legacy.layout;
 
-      if (vk->vkCreateDescriptorUpdateTemplate(vk->device(), &templateInfo, nullptr, &m_legacy.updateTemplate))
-        throw DxvkError("DxvkDescriptorSetLayout: Failed to create descriptor update template");
+        if (vk->vkCreateDescriptorUpdateTemplate(vk->device(), &templateInfo, nullptr, &m_legacy.updateTemplate))
+          throw DxvkError("DxvkDescriptorSetLayout: Failed to create descriptor update template");
+      }
     }
   }
 
@@ -242,8 +283,10 @@ namespace dxvk {
   DxvkPipelineLayout::~DxvkPipelineLayout() {
     auto vk = m_device->vkd();
 
-    if (!m_device->canUseDescriptorHeap())
+    if (!m_device->canUseDescriptorHeap()) {
+      vk->vkDestroyDescriptorUpdateTemplate(vk->device(), m_legacy.pushUpdateTemplate, nullptr);
       vk->vkDestroyPipelineLayout(vk->device(), m_legacy.layout, nullptr);
+    }
   }
 
 
@@ -403,6 +446,36 @@ namespace dxvk {
 
     if (vk->vkCreatePipelineLayout(vk->device(), &layoutInfo, nullptr, &m_legacy.layout))
       throw DxvkError("DxvkPipelineLayout: Failed to create pipeline layout");
+
+    if (!m_device->canUseDescriptorBuffer()) {
+      uint32_t baseSetIndex = uint32_t(usesSamplerHeap());
+
+      for (uint32_t i = 0u; i < key.getDescriptorSetCount(); i++) {
+        if (m_setLayouts[i] && m_setLayouts[i]->isPushDescriptor()) {
+          const auto& entries = m_setLayouts[i]->getPushTemplateEntries();
+
+          if (!entries.empty()) {
+            VkDescriptorUpdateTemplateCreateInfo templateInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO };
+            templateInfo.descriptorUpdateEntryCount = entries.size();
+            templateInfo.pDescriptorUpdateEntries = entries.data();
+            templateInfo.templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS;
+            templateInfo.pipelineBindPoint = m_bindPoint;
+            templateInfo.pipelineLayout = m_legacy.layout;
+            templateInfo.set = i + baseSetIndex;
+
+            if (vk->vkCreateDescriptorUpdateTemplate(vk->device(), &templateInfo, nullptr, &m_legacy.pushUpdateTemplate)) {
+              vk->vkDestroyPipelineLayout(vk->device(), m_legacy.layout, nullptr);
+              m_legacy.layout = VK_NULL_HANDLE;
+              throw DxvkError("DxvkPipelineLayout: Failed to create push descriptor update template");
+            }
+
+            m_legacy.pushSetMask = 1u << i;
+          }
+
+          break;
+        }
+      }
+    }
   }
 
 
@@ -641,7 +714,7 @@ namespace dxvk {
     auto pushDataBlocks = buildPushDataBlocks(type, device, setInfos, builder, manager);
 
     // Descriptor processing needs to know the exact push data offsets
-    auto setLayouts = buildDescriptorSetLayouts(type, flags, setInfos, builder, manager);
+    auto setLayouts = buildDescriptorSetLayouts(type, device, flags, setInfos, builder, manager);
 
     // Create the actual pipeline layout
     auto& layout = m_layouts[uint32_t(type)];
@@ -745,6 +818,7 @@ namespace dxvk {
   small_vector<const DxvkDescriptorSetLayout*, DxvkPipelineBindings::MaxSets>
   DxvkPipelineBindings::buildDescriptorSetLayouts(
           DxvkPipelineLayoutType      type,
+          DxvkDevice*                 device,
           DxvkPipelineLayoutFlags     flags,
     const SetInfos&                   setInfos,
     const DxvkPipelineLayoutBuilder&  builder,
@@ -823,6 +897,37 @@ namespace dxvk {
 
       for (uint32_t i = 0u; i < builder.getSpecDataBindingCount(); i++)
         layout.bindingMap.addBinding(builder.getSpecDataBinding(i), dstMapping);
+    }
+
+    // On the legacy binding model, promote the highest-churn eligible set
+    // (uniform buffers first, else any eligible set) to a push descriptor set.
+    // Independent (GPL) layouts stay non-push so partial stage libraries cannot
+    // combine into a linked layout with more than one push descriptor set.
+    if (type == DxvkPipelineLayoutType::Merged && device->canUsePushDescriptors()) {
+      uint32_t maxPush = device->properties().khrPushDescriptor.maxPushDescriptors;
+      uint32_t pushSet = ~0u;
+
+      for (uint32_t i = 0u; i < setInfos.count; i++) {
+        if ((setInfos.mask & (1u << i))
+         && !layout.setUniformBuffers[i].empty()
+         && setLayoutKeys[i].canUsePushDescriptor(maxPush)) {
+          pushSet = i;
+          break;
+        }
+      }
+
+      if (pushSet == ~0u) {
+        for (uint32_t i = 0u; i < setInfos.count; i++) {
+          if ((setInfos.mask & (1u << i))
+           && setLayoutKeys[i].canUsePushDescriptor(maxPush)) {
+            pushSet = i;
+            break;
+          }
+        }
+      }
+
+      if (pushSet != ~0u)
+        setLayoutKeys[pushSet].setPushDescriptor(true);
     }
 
     // Create the actual descriptor set layout objects

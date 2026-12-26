@@ -408,6 +408,7 @@ namespace dxvk {
     // Make sure the main command buffer is initialized since we can
     // reasonably expect that to always get used. Saves some checks
     // during command recording.
+    resetBoundDescriptors();
     m_cmd = DxvkCommandSubmissionInfo();
     m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)] = allocateCommandBuffer(DxvkCmdBuffer::ExecBuffer);
   }
@@ -444,6 +445,7 @@ namespace dxvk {
     }
 
     // Reset all command buffer handles
+    resetBoundDescriptors();
     m_cmd = DxvkCommandSubmissionInfo();
 
     // Increment queue submission count
@@ -471,6 +473,7 @@ namespace dxvk {
 
     m_cmdSubmissions.push_back(m_cmd);
 
+    resetBoundDescriptors();
     m_cmd = DxvkCommandSubmissionInfo();
     m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)] = allocateCommandBuffer(DxvkCmdBuffer::ExecBuffer);
   }
@@ -478,6 +481,7 @@ namespace dxvk {
   
   void DxvkCommandList::reset() {
     resetCheckpoints();
+    resetBoundDescriptors();
 
     // We will re-apply heap bindings first thing in a
     // new command list, so reset this flag here
@@ -551,8 +555,6 @@ namespace dxvk {
     auto setLayout = layout->getDescriptorSetLayout(0u);
 
     if (descriptorCount && setLayout && !setLayout->isEmpty()) {
-      VkDescriptorSet set = m_descriptorPool->alloc(m_trackingId, setLayout);
-
       small_vector<DxvkLegacyDescriptor, 16u> descriptors;
 
       for (uint32_t i = 0u; i < descriptorCount; i++) {
@@ -592,26 +594,51 @@ namespace dxvk {
         }
       }
 
-      this->updateDescriptorSetWithTemplate(set,
-        setLayout->getSetUpdateTemplate(),
-        descriptors.data());
+      if (setLayout->isPushDescriptor()) {
+        if (layout->usesSamplerHeap()) {
+          VkDescriptorSet samplerSet = m_device->getSamplerDescriptorSet().set;
 
-      // Bind set as well as the global sampler heap, if requested
-      small_vector<VkDescriptorSet, 2u> sets;
+          VkBindDescriptorSetsInfo bindInfo = { VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO };
+          bindInfo.stageFlags = layout->getShaderStageMask();
+          bindInfo.layout = layout->getPipelineLayout();
+          bindInfo.firstSet = 0u;
+          bindInfo.descriptorSetCount = 1u;
+          bindInfo.pDescriptorSets = &samplerSet;
 
-      if (layout->usesSamplerHeap())
-        sets.push_back(m_device->getSamplerDescriptorSet().set);
+          this->cmdBindDescriptorSets(cmdBuffer, &bindInfo);
+        }
 
-      sets.push_back(set);
+        VkPushDescriptorSetWithTemplateInfo pushInfo = { VK_STRUCTURE_TYPE_PUSH_DESCRIPTOR_SET_WITH_TEMPLATE_INFO };
+        pushInfo.descriptorUpdateTemplate = layout->getPushDescriptorUpdateTemplate();
+        pushInfo.layout = layout->getPipelineLayout();
+        pushInfo.set = uint32_t(layout->usesSamplerHeap());
+        pushInfo.pData = descriptors.data();
 
-      VkBindDescriptorSetsInfo bindInfo = { VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO };
-      bindInfo.stageFlags = layout->getShaderStageMask();
-      bindInfo.layout = layout->getPipelineLayout();
-      bindInfo.firstSet = 0u;
-      bindInfo.descriptorSetCount = sets.size();
-      bindInfo.pDescriptorSets = sets.data();
+        this->cmdPushDescriptorSetWithTemplate(cmdBuffer, &pushInfo);
+      } else {
+        VkDescriptorSet set = m_descriptorPool->alloc(m_trackingId, setLayout);
 
-      this->cmdBindDescriptorSets(cmdBuffer, &bindInfo);
+        this->updateDescriptorSetWithTemplate(set,
+          setLayout->getSetUpdateTemplate(),
+          descriptors.data());
+
+        // Bind set as well as the global sampler heap, if requested
+        small_vector<VkDescriptorSet, 2u> sets;
+
+        if (layout->usesSamplerHeap())
+          sets.push_back(m_device->getSamplerDescriptorSet().set);
+
+        sets.push_back(set);
+
+        VkBindDescriptorSetsInfo bindInfo = { VK_STRUCTURE_TYPE_BIND_DESCRIPTOR_SETS_INFO };
+        bindInfo.stageFlags = layout->getShaderStageMask();
+        bindInfo.layout = layout->getPipelineLayout();
+        bindInfo.firstSet = 0u;
+        bindInfo.descriptorSetCount = sets.size();
+        bindInfo.pDescriptorSets = sets.data();
+
+        this->cmdBindDescriptorSets(cmdBuffer, &bindInfo);
+      }
     }
 
     // Update push constants
@@ -629,7 +656,7 @@ namespace dxvk {
       pushInfo.size = pushDataBlock.getSize();
       pushInfo.pValues = dataCopy.data();
 
-      this->cmdPushConstants(cmdBuffer, &pushInfo);
+      this->cmdPushConstants(cmdBuffer, &pushInfo, layout);
     }
   }
 
@@ -924,6 +951,7 @@ namespace dxvk {
       bindDescriptorBuffers(secondary);
 
     m_execBuffer = std::exchange(m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)], secondary);
+    resetBoundDescriptors();
   }
 
 
@@ -935,6 +963,7 @@ namespace dxvk {
 
     m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)] = m_execBuffer;
     m_execBuffer = VK_NULL_HANDLE;
+    resetBoundDescriptors();
     return cmd;
   }
 
@@ -943,6 +972,7 @@ namespace dxvk {
           uint32_t                count,
           VkCommandBuffer*        commandBuffers) {
     m_cmd.execCommands = true;
+    resetBoundDescriptors();
 
     VkCommandBuffer primary = getCmdBuffer();
     m_vkd->vkCmdExecuteCommands(primary, count, commandBuffers);
