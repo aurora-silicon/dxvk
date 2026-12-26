@@ -3061,10 +3061,6 @@ namespace dxvk {
         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
 
-      if (m_execBarriers.hasDeferredMemoryStages(AttachmentStages)
-       || m_execBarriers.hasDeferredImageBarrier(dstImage->handle(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
-        continue;
-
       bool needsNewBackingStorage = false;
 
       if (dstImage->info().stages & graphicsStages) {
@@ -3080,6 +3076,8 @@ namespace dxvk {
         }
       }
 
+      bool isSparse = (dstImage->info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u;
+
       if (needsNewBackingStorage) {
         auto imageSubresource = dstImage->getAvailableSubresources();
 
@@ -3089,6 +3087,11 @@ namespace dxvk {
         // On desktop there's no real point in allocating extra memory, just do
         // the resolve late instead.
         if (!m_device->perfHints().preferRenderPassOps)
+          continue;
+
+        // Ensure any deferred memory barrier targeting attachment stages can be
+        // sliced cleanly before relocating backing storage for the resolve.
+        if (!m_execBarriers.canFlushDeferredStages(AttachmentStages, 0u, nullptr, 0u))
           continue;
 
         // Allocate and assign new backing storage. Deliberately don't go through
@@ -3115,7 +3118,25 @@ namespace dxvk {
         dstImage->resetTracking();
 
         m_cmd->track(std::move(oldStorage));
+      } else {
+        VkImage dstHandle = dstImage->handle();
+        const VkImage* imageFilter = isSparse ? nullptr : &dstHandle;
+        size_t imageCount = isSparse ? 0u : 1u;
+
+        if (!m_execBarriers.canFlushDeferredStages(AttachmentStages, AttachmentStages, imageFilter, imageCount))
+          continue;
       }
+
+      // Flush only the deferred attachment-stage slice from pre-pass barriers
+      // so the folded resolve synchronizes against prior work without touching
+      // non-deferred barriers recorded during the active render pass.
+      VkImage dstHandle = dstImage->handle();
+      VkPipelineStageFlags2 imgDstStageFilter = needsNewBackingStorage ? 0u : AttachmentStages;
+      const VkImage* imageFilter = isSparse ? nullptr : &dstHandle;
+      size_t imageCount = isSparse ? 0u : 1u;
+
+      m_execBarriers.flushDeferredStages(m_cmd,
+        AttachmentStages, imgDstStageFilter, imageFilter, imageCount);
 
       // Ensure any deferred WAR barrier against attachment writes completes
       // before the folded render pass resolve writes the destination image.
@@ -5562,10 +5583,21 @@ namespace dxvk {
     Rc<DxvkImageView> dstView = dstImage.createView(key);
 
     // Check whether there are any hazards for the destination image,
-    // and track the write access as necessary.
-    if (m_deferredWar.fragmentWrite != 0u
+    // and track the write access as necessary. Deferred fragment-write WAR
+    // barriers only cover reads in the current command list, so an untracked
+    // non-sparse destination needs no barrier; on secondary-command-buffer
+    // passes, a tracked destination can emit the WAR barrier immediately before
+    // cmdBeginRendering when the pass closes instead of splitting the pass.
+    bool isSparse = (dstImage.info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u;
+    bool needsFragmentWar = m_deferredWar.fragmentWrite != 0u
+      && (isSparse || dstImage.isTracked(m_trackingId, DxvkAccess::Write));
+    bool hasDeferredImgBarrier = isSparse
+      ? m_execBarriers.hasDeferredImageStages(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+      : m_execBarriers.hasDeferredImageBarrier(dstImage.handle(), VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
+
+    if ((needsFragmentWar && !m_flags.test(DxvkContextFlag::GpRenderPassSecondaryCmd))
      || m_execBarriers.hasDeferredMemoryStages(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
-     || m_execBarriers.hasDeferredImageBarrier(dstImage.handle(), VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+     || hasDeferredImgBarrier
      || resourceHasAccess(dstImage, dstSubresource, dstOffset, extent, DxvkAccess::Write, DxvkAccessOp::None)
      || resourceHasAccess(dstImage, dstSubresource, dstOffset, extent, DxvkAccess::Read, DxvkAccessOp::None)
      || findOverlappingDeferredClear(dstImage, vk::makeSubresourceRange(dstSubresource)))
@@ -5609,6 +5641,9 @@ namespace dxvk {
 
     if (!pipeline.pipeline)
       return false;
+
+    if (needsFragmentWar)
+      m_flags.set(DxvkContextFlag::GpRenderPassFlushFragmentWar);
 
     // Issue by-region barrier before the copy
     VkImageMemoryBarrier2 barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
@@ -7285,6 +7320,27 @@ namespace dxvk {
     if (m_flags.test(DxvkContextFlag::GpRenderPassSecondaryCmd)) {
       m_flags.clr(DxvkContextFlag::GpRenderPassSecondaryCmd);
       VkCommandBuffer cmdBuffer = m_cmd->endSecondaryCommandBuffer();
+
+      // If an inline copy inside the secondary command buffer wrote a tracked
+      // destination while a deferred fragment-write WAR barrier was pending,
+      // emit that WAR barrier before cmdBeginRendering so prior reads complete
+      // before the inline copy executes.
+      if (unlikely(m_flags.test(DxvkContextFlag::GpRenderPassFlushFragmentWar))) {
+        m_flags.clr(DxvkContextFlag::GpRenderPassFlushFragmentWar);
+
+        if (m_deferredWar.fragmentWrite != 0u) {
+          VkMemoryBarrier2 warBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+          warBarrier.srcStageMask = m_deferredWar.fragmentWrite;
+          warBarrier.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+          VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+          depInfo.memoryBarrierCount = 1u;
+          depInfo.pMemoryBarriers = &warBarrier;
+
+          m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
+          m_deferredWar.fragmentWrite = 0u;
+        }
+      }
 
       // Record scoped rendering commands with potentially
       // modified store or resolve ops here
@@ -9288,7 +9344,8 @@ namespace dxvk {
     bool needsFragmentWar = hasFragmentWrites && (m_deferredWar.fragmentWrite != 0u);
     bool needsDeferredGfx = m_execBarriers.hasDeferredBarriers()
       && (m_execBarriers.hasDeferredMemoryStages(gfxMemDst)
-       || m_execBarriers.hasDeferredImageStages(gfxImgDst));
+       || (m_execBarriers.hasDeferredImageStages(gfxImgDst)
+        && this->hasDeferredImageBarrierForPipeline(m_state.gp.pipeline->getLayout(), gfxImgDst)));
 
     if (checkHazards || needsDeferredGfx || needsPreRasterWar || needsFragmentWar) {
       // Always evaluate checkGraphicsHazards when checkHazards is true so
@@ -10293,6 +10350,7 @@ namespace dxvk {
     // before any draw or dispatch command is recorded.
     m_flags.clr(
       DxvkContextFlag::GpRenderPassActive,
+      DxvkContextFlag::GpRenderPassFlushFragmentWar,
       DxvkContextFlag::GpXfbActive,
       DxvkContextFlag::GpIndependentSets,
       DxvkContextFlag::CpComputePassActive);
@@ -11634,6 +11692,74 @@ namespace dxvk {
 
   void DxvkContext::flushAllDeferredWarBarriers() {
     flushDeferredWarStages(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
+  }
+
+
+  bool DxvkContext::hasDeferredImageBarrierForPipeline(
+    const DxvkPipelineBindings*     layout,
+          VkPipelineStageFlags2     imgDstStages) const {
+    if (!layout)
+      return true;
+
+    auto isImageDescriptor = [] (VkDescriptorType type) {
+      return type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+          || type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+          || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+          || type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    };
+
+    auto checkBoundImage = [this] (const DxvkShaderDescriptor& binding, VkPipelineStageFlags2 stages) {
+      const auto& res = m_resources[binding.getResourceIndex()];
+
+      if (!res.imageView)
+        return false;
+
+      if (unlikely(binding.getDescriptorType() == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+       && res.imageView->isMultisampled() && !binding.isMultisampled()
+       && m_device->config().enableImplicitResolves))
+        return m_execBarriers.hasDeferredImageStages(stages);
+
+      const DxvkImage* image = res.imageView->image();
+
+      if (unlikely(image->info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+        return m_execBarriers.hasDeferredImageStages(stages);
+
+      return m_execBarriers.hasDeferredImageBarrier(image->handle(), stages);
+    };
+
+    auto rwRange = layout->getReadWriteResources();
+
+    for (uint32_t j = 0u; j < rwRange.bindingCount; j++) {
+      const auto& binding = rwRange.bindings[j];
+
+      if (isImageDescriptor(binding.getDescriptorType())) {
+        VkPipelineStageFlags2 stages = util::pipelineStages(binding.getStageMask()) & imgDstStages;
+
+        if (stages && checkBoundImage(binding, stages))
+          return true;
+      }
+    }
+
+    VkShaderStageFlags stageMask = layout->getNonemptyStageMask() & VK_SHADER_STAGE_ALL_GRAPHICS;
+
+    for (auto stageIndex : bit::BitMask(uint32_t(stageMask))) {
+      VkShaderStageFlagBits stage = VkShaderStageFlagBits(1u << stageIndex);
+      VkPipelineStageFlags2 stages = util::pipelineStages(stage) & imgDstStages;
+
+      if (!stages || !m_execBarriers.hasDeferredImageStages(stages))
+        continue;
+
+      auto roRange = layout->getReadOnlyResourcesForStage(stage);
+
+      for (uint32_t j = 0u; j < roRange.bindingCount; j++) {
+        const auto& binding = roRange.bindings[j];
+
+        if (isImageDescriptor(binding.getDescriptorType()) && checkBoundImage(binding, stages))
+          return true;
+      }
+    }
+
+    return false;
   }
 
 

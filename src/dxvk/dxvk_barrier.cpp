@@ -617,7 +617,7 @@ namespace dxvk {
           size_t                        imageCount,
           VkMemoryBarrier2&             emitMemory,
           small_vector<VkImageMemoryBarrier2, 8u>& emitImages) {
-    if (source.empty())
+    if (source.empty() || !dstStageFilter)
       return;
 
     size_t dstIndex = 0u;
@@ -786,6 +786,42 @@ namespace dxvk {
   }
 
 
+  bool DxvkBarrierBatch::flushDeferredStages(
+    const Rc<DxvkCommandList>&        list,
+          VkPipelineStageFlags2       memDstStageFilter,
+          VkPipelineStageFlags2       imgDstStageFilter,
+    const VkImage*                    images,
+          size_t                      imageCount) {
+    if (unlikely(hasUnsplittableDeferredBarriers(memDstStageFilter, imgDstStageFilter, images, imageCount)))
+      return false;
+
+    VkMemoryBarrier2 emitMemory = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    small_vector<VkImageMemoryBarrier2, 8u> emitImages;
+
+    extractMemorySliceInPlace(m_deferredMemoryBarrier, memDstStageFilter, emitMemory);
+
+    if (imgDstStageFilter)
+      extractImageSliceInPlace(m_deferredImageBarriers, imgDstStageFilter, images, imageCount, emitMemory, emitImages);
+
+    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+
+    if (emitMemory.srcStageMask | emitMemory.dstStageMask) {
+      depInfo.memoryBarrierCount = 1;
+      depInfo.pMemoryBarriers = &emitMemory;
+    }
+
+    if (!emitImages.empty()) {
+      depInfo.imageMemoryBarrierCount = emitImages.size();
+      depInfo.pImageMemoryBarriers = emitImages.data();
+    }
+
+    if (depInfo.memoryBarrierCount | depInfo.imageMemoryBarrierCount)
+      list->cmdPipelineBarrier(m_cmdBuffer, &depInfo);
+
+    return true;
+  }
+
+
   void DxvkBarrierBatch::finalize(
     const Rc<DxvkCommandList>&        list) {
     if (m_hostDstAccess) {
@@ -828,6 +864,35 @@ namespace dxvk {
 
     for (const auto& b : m_deferredImageBarriers) {
       if (isUnsplittable(b))
+        return true;
+    }
+
+    return false;
+  }
+
+
+  bool DxvkBarrierBatch::hasUnsplittableDeferredBarriers(
+          VkPipelineStageFlags2       memDstStageFilter,
+          VkPipelineStageFlags2       imgDstStageFilter,
+    const VkImage*                    images,
+          size_t                      imageCount) const {
+    VkPipelineStageFlags2 memUnsplittable = expandStageMatchMask(memDstStageFilter) & ~memDstStageFilter;
+
+    if (m_deferredMemoryBarrier.dstStageMask & memUnsplittable)
+      return true;
+
+    if (!imgDstStageFilter)
+      return false;
+
+    VkPipelineStageFlags2 imgUnsplittable = expandStageMatchMask(imgDstStageFilter) & ~imgDstStageFilter;
+
+    for (const auto& b : m_deferredImageBarriers) {
+      if (!matchesImageFilter(b.image, images, imageCount))
+        continue;
+
+      if (b.oldLayout != b.newLayout
+       || b.srcQueueFamilyIndex != b.dstQueueFamilyIndex
+       || (b.dstStageMask & imgUnsplittable) != 0u)
         return true;
     }
 

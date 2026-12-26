@@ -29,6 +29,7 @@ namespace dxvk {
     GpRenderPassSecondaryCmd,   ///< Render pass uses secondary command buffer
     GpRenderPassSideEffects,    ///< Render pass has side effects
     GpRenderPassNeedsFlush,     ///< Render pass has pending resolves or discards
+    GpRenderPassFlushFragmentWar, ///< Secondary-cmd render pass needs deferred fragment-write WAR barrier before begin
     GpRenderPassUnsynchronized, ///< Render pass is not fully serialized.
     GpHasUnboundDeferredClears, ///< Deferred clears exist for non-bound render targets
     GpXfbActive,                ///< Transform feedback is enabled
