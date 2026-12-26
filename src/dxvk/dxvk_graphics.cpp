@@ -1061,21 +1061,62 @@ namespace dxvk {
                        |  VK_ACCESS_TRANSFORM_FEEDBACK_WRITE_BIT_EXT;
     }
 
+    constexpr VkShaderStageFlags PreRasterStages
+      = VK_SHADER_STAGE_VERTEX_BIT
+      | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
+      | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
+      | VK_SHADER_STAGE_GEOMETRY_BIT;
+
     if (m_barrier.access & (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) {
       m_flags.set(DxvkGraphicsPipelineFlag::HasStorageDescriptors);
-
-      constexpr VkShaderStageFlags PreRasterStages
-        = VK_SHADER_STAGE_VERTEX_BIT
-        | VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT
-        | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT
-        | VK_SHADER_STAGE_GEOMETRY_BIT;
 
       if (m_layout.getWriteStageMask() & PreRasterStages)
         m_flags.set(DxvkGraphicsPipelineFlag::HasPreRasterWrites);
 
+      if (m_layout.getWriteStageMask() & VK_SHADER_STAGE_FRAGMENT_BIT)
+        m_flags.set(DxvkGraphicsPipelineFlag::HasFragmentWrites);
+
       if (m_layout.getHazardousStageMask())
         m_flags.set(DxvkGraphicsPipelineFlag::UnrollMergedDraws);
     }
+
+    auto isImageDescriptor = [] (VkDescriptorType type) {
+      return type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+          || type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+          || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    };
+
+    bool hasPreRasterImageAccess = false;
+
+    for (auto stageIndex : bit::BitMask(uint32_t(m_layout.getNonemptyStageMask() & PreRasterStages))) {
+      VkShaderStageFlagBits stage = VkShaderStageFlagBits(1u << stageIndex);
+      auto roRange = m_layout.getReadOnlyResourcesForStage(stage);
+
+      for (uint32_t i = 0u; i < roRange.bindingCount; i++) {
+        if (isImageDescriptor(roRange.bindings[i].getDescriptorType())) {
+          hasPreRasterImageAccess = true;
+          break;
+        }
+      }
+
+      if (hasPreRasterImageAccess)
+        break;
+    }
+
+    if (!hasPreRasterImageAccess) {
+      auto rwRange = m_layout.getReadWriteResources();
+
+      for (uint32_t i = 0u; i < rwRange.bindingCount; i++) {
+        if ((rwRange.bindings[i].getStageMask() & PreRasterStages)
+         && isImageDescriptor(rwRange.bindings[i].getDescriptorType())) {
+          hasPreRasterImageAccess = true;
+          break;
+        }
+      }
+    }
+
+    if (hasPreRasterImageAccess)
+      m_flags.set(DxvkGraphicsPipelineFlag::HasPreRasterImageAccess);
 
     if (m_shaders.fs && !m_flags.test(DxvkGraphicsPipelineFlag::HasRasterizerDiscard)) {
       if (m_shaders.fs->metadata().flags.test(DxvkShaderFlag::HasSampleRateShading))

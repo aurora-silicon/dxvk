@@ -1454,7 +1454,7 @@ namespace dxvk {
     DxvkGlobalPipelineBarrier m_renderPassBarrierSrc = { };
     DxvkGlobalPipelineBarrier m_renderPassBarrierDst = { };
     VkPipelineStageFlags2     m_renderPassPreRasterWriteStages = 0u;
-    VkPipelineStageFlags2     m_deferredPreRasterWarSrcStages = 0u;
+    DxvkDeferredWarBarriers   m_deferredWar = { };
 
     std::vector<DxvkDeferredClear> m_deferredClears;
     small_vector<Rc<DxvkImage>, 8u> m_deferredDiscards;
@@ -1745,7 +1745,7 @@ namespace dxvk {
 
     void flushClearsInline();
 
-    void flushClears(
+    bool flushClears(
             bool                      useRenderPass);
 
     void flushDeferredImageDiscards(
@@ -2236,10 +2236,17 @@ namespace dxvk {
 
     void flushBarriers();
 
+    void flushGraphicsBarriers(
+            VkPipelineStageFlags2     memDstStages,
+            VkPipelineStageFlags2     imgDstStages);
+
     void flushComputeBarriers(
             VkPipelineStageFlags2     dstStages);
 
-    void flushPreRasterWarBarriers();
+    void flushDeferredWarStages(
+            VkPipelineStageFlags2     writeStages);
+
+    void flushAllDeferredWarBarriers();
 
     bool resourceHasAccess(
             DxvkBuffer&               buffer,

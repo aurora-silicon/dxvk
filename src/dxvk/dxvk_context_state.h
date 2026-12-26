@@ -279,6 +279,22 @@ namespace dxvk {
 
 
   /**
+   * \brief Deferred write-after-read source stage buckets
+   *
+   * Accumulates source pipeline stages from synchronized read-only render
+   * passes so pure write-after-read execution dependencies are only emitted
+   * for the exact writer stage class that subsequently writes a resource.
+   */
+  struct DxvkDeferredWarBarriers {
+    VkPipelineStageFlags2 attachmentWrite = 0u;
+    VkPipelineStageFlags2 fragmentWrite   = 0u;
+    VkPipelineStageFlags2 preRasterWrite  = 0u;
+    VkPipelineStageFlags2 computeWrite    = 0u;
+    VkPipelineStageFlags2 transferWrite   = 0u;
+  };
+
+
+  /**
    * \brief Deferred clear batch
    */
   class DxvkClearBatch {

@@ -333,18 +333,53 @@ namespace dxvk {
       const Rc<DxvkCommandList>&        list);
 
     /**
-     * \brief Flushes only the compute-relevant destination slice
+     * \brief Flushes only the requested destination stage slices
      *
-     * Emits barriers narrowed to \c dstStageFilter (typically compute
-     * plus optional draw-indirect) while retaining any non-compute
-     * destination stages in a deferred batch that is flushed when
-     * leaving the compute pass or on the next full flush.
+     * Emits memory barriers narrowed to \c memDstStageFilter and image
+     * barriers narrowed to \c imgDstStageFilter while retaining any
+     * remaining destination stages in a deferred batch that is flushed
+     * when a subsequent consumer requires them or on the next full flush.
+     * \param [in] list Command list
+     * \param [in] memDstStageFilter Destination stages for memory barriers
+     * \param [in] imgDstStageFilter Destination stages for image barriers
+     */
+    void flushStages(
+      const Rc<DxvkCommandList>&        list,
+            VkPipelineStageFlags2       memDstStageFilter,
+            VkPipelineStageFlags2       imgDstStageFilter);
+
+    /**
+     * \brief Flushes tracked destination stage slices without clearing unrelated barriers
+     *
+     * Extracts and emits matching destination stage slices in place from
+     * both pending and deferred barriers, optionally filtered to a set of
+     * target image handles, while leaving unrelated pending barriers intact
+     * so resource-tracker state stays valid.
+     * \param [in] list Command list
+     * \param [in] memDstStageFilter Destination stages for memory barriers
+     * \param [in] imgDstStageFilter Destination stages for image barriers
+     * \param [in] images Optional list of image handles to match (null matches all)
+     * \param [in] imageCount Number of handles in \c images
+     * \returns \c true if the slices were emitted cleanly, \c false if an
+     *    unsplittable barrier requires a full flush fallback
+     */
+    bool flushTrackedStages(
+      const Rc<DxvkCommandList>&        list,
+            VkPipelineStageFlags2       memDstStageFilter,
+            VkPipelineStageFlags2       imgDstStageFilter,
+      const VkImage*                    images,
+            size_t                      imageCount);
+
+    /**
+     * \brief Flushes only the compute-relevant destination slice
      * \param [in] list Command list
      * \param [in] dstStageFilter Destination stages to synchronize now
      */
     void flushCompute(
       const Rc<DxvkCommandList>&        list,
-            VkPipelineStageFlags2       dstStageFilter);
+            VkPipelineStageFlags2       dstStageFilter) {
+      flushStages(list, dstStageFilter, dstStageFilter);
+    }
 
     /**
      * \brief Flushes batched memory and host barriers
@@ -354,7 +389,7 @@ namespace dxvk {
       const Rc<DxvkCommandList>&        list);
 
     /**
-     * \brief Checks whether deferred non-compute barriers are pending
+     * \brief Checks whether any deferred stage-sliced barriers are pending
      * \returns \c true if any deferred barriers have not been flushed
      */
     bool hasDeferredBarriers() const {
@@ -363,27 +398,21 @@ namespace dxvk {
     }
 
     /**
-     * \brief Checks whether deferred barriers target any of the given stages
+     * \brief Checks whether deferred memory barriers target any of the given stages
      * \param [in] stages Pipeline stages to check
-     * \returns \c true if any deferred barrier targets \c stages
+     * \returns \c true if deferred memory barriers target \c stages
      */
-    bool hasDeferredStages(VkPipelineStageFlags2 stages) const {
-      VkPipelineStageFlags2 matchMask = stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    bool hasDeferredMemoryStages(VkPipelineStageFlags2 stages) const {
+      return (m_deferredMemoryBarrier.dstStageMask & expandStageMatchMask(stages)) != 0u;
+    }
 
-      constexpr VkPipelineStageFlags2 GraphicsStages
-        = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
-        | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT
-        | vk::StagePreRasterWriteMask
-        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-        | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
-        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
-        | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-
-      if (stages & GraphicsStages)
-        matchMask |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
-
-      if (m_deferredMemoryBarrier.dstStageMask & matchMask)
-        return true;
+    /**
+     * \brief Checks whether deferred image barriers target any of the given stages
+     * \param [in] stages Pipeline stages to check
+     * \returns \c true if any deferred image barrier targets \c stages
+     */
+    bool hasDeferredImageStages(VkPipelineStageFlags2 stages) const {
+      VkPipelineStageFlags2 matchMask = expandStageMatchMask(stages);
 
       for (const auto& b : m_deferredImageBarriers) {
         if (b.dstStageMask & matchMask)
@@ -391,6 +420,34 @@ namespace dxvk {
       }
 
       return false;
+    }
+
+    /**
+     * \brief Checks whether a specific image has a deferred barrier for the given stages
+     * \param [in] image Vulkan image handle
+     * \param [in] stages Pipeline stages to check
+     * \returns \c true if a deferred barrier for \c image targets \c stages
+     */
+    bool hasDeferredImageBarrier(
+            VkImage                     image,
+            VkPipelineStageFlags2       stages) const {
+      VkPipelineStageFlags2 matchMask = expandStageMatchMask(stages);
+
+      for (const auto& b : m_deferredImageBarriers) {
+        if (b.image == image && (b.dstStageMask & matchMask))
+          return true;
+      }
+
+      return false;
+    }
+
+    /**
+     * \brief Checks whether deferred barriers target any of the given stages
+     * \param [in] stages Pipeline stages to check
+     * \returns \c true if any deferred barrier targets \c stages
+     */
+    bool hasDeferredStages(VkPipelineStageFlags2 stages) const {
+      return hasDeferredMemoryStages(stages) || hasDeferredImageStages(stages);
     }
 
     /**
@@ -402,8 +459,8 @@ namespace dxvk {
     }
 
     /**
-     * \brief Checks whether there are barriers using the given source stages
-     * \returns \c true if any barriers use the given source stages
+     * \brief Checks whether there are non-deferred barriers using the given source stages
+     * \returns \c true if any non-deferred barriers use the given source stages
      */
     bool hasPendingStages(VkPipelineStageFlags2 stages) const {
       if (m_memoryBarrier.srcStageMask & stages)
@@ -418,8 +475,8 @@ namespace dxvk {
     }
 
     /**
-     * \brief Checks whether there are barriers using any of the given access flags
-     * \returns \c true if any barriers use the given source access flags
+     * \brief Checks whether there are non-deferred barriers using any of the given access flags
+     * \returns \c true if any non-deferred barriers use the given source access flags
      */
     bool hasPendingAccess(VkAccessFlags2 access) const {
       access |= VK_ACCESS_2_MEMORY_WRITE_BIT;
@@ -436,11 +493,39 @@ namespace dxvk {
     }
 
     /**
-     * \brief Checks whether there are barriers targeting any of the given access flags
+     * \brief Checks whether any non-deferred pending write targets the given stages
+     *
+     * Deferred barriers are checked directly on every draw and dispatch
+     * regardless of pass synchronization mode, so only non-deferred pending
+     * writes prevent reverting a large unsynchronized pass to synchronized mode.
+     * \param [in] memStages Memory barrier destination stages
+     * \param [in] imgStages Image barrier destination stages
+     * \returns \c true if a non-deferred write barrier targets any of those stages
+     */
+    bool hasPendingWriteForStages(
+            VkPipelineStageFlags2       memStages,
+            VkPipelineStageFlags2       imgStages) const {
+      constexpr VkAccessFlags2 WriteMask = vk::AccessWriteMask2 | VK_ACCESS_2_MEMORY_WRITE_BIT;
+      VkPipelineStageFlags2 memMatch = expandStageMatchMask(memStages);
+      VkPipelineStageFlags2 imgMatch = expandStageMatchMask(imgStages);
+
+      if ((m_memoryBarrier.srcAccessMask & WriteMask) && (m_memoryBarrier.dstStageMask & memMatch))
+        return true;
+
+      for (const auto& b : m_imageBarriers) {
+        if ((b.srcAccessMask & WriteMask) && (b.dstStageMask & imgMatch))
+          return true;
+      }
+
+      return false;
+    }
+
+    /**
+     * \brief Checks whether there are non-deferred barriers targeting any of the given access flags
      *
      * \param [in] access Access flags to check. Will implicitly also include
      *             checks for memory read/write as necessary.
-     * \returns \c true if any barriers use the given source access flags
+     * \returns \c true if any non-deferred barriers target the given access flags
      */
     bool hasTargetAccess(VkAccessFlags2 access) const {
       if (access & vk::AccessReadMask2) access |= VK_ACCESS_2_MEMORY_READ_BIT;
@@ -472,8 +557,48 @@ namespace dxvk {
     std::vector<VkImageMemoryBarrier2> m_imageBarriers = { };
     std::vector<VkImageMemoryBarrier2> m_deferredImageBarriers = { };
 
+    static VkPipelineStageFlags2 expandStageMatchMask(
+            VkPipelineStageFlags2       stages) {
+      if (!stages)
+        return 0u;
+
+      VkPipelineStageFlags2 matchMask = stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+      constexpr VkPipelineStageFlags2 GraphicsStages
+        = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+        | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT
+        | vk::StagePreRasterWriteMask
+        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+        | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+        | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+      if (stages & GraphicsStages)
+        matchMask |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+
+      return matchMask;
+    }
+
+    static bool matchesImageFilter(
+            VkImage                     image,
+      const VkImage*                    images,
+            size_t                      imageCount) {
+      if (!images)
+        return true;
+
+      for (size_t i = 0u; i < imageCount; i++) {
+        if (images[i] == image)
+          return true;
+      }
+
+      return false;
+    }
+
     bool hasUnsplittableBarriers(
-            VkPipelineStageFlags2       dstStageFilter) const;
+            VkPipelineStageFlags2       memDstStageFilter,
+            VkPipelineStageFlags2       imgDstStageFilter,
+      const VkImage*                    images,
+            size_t                      imageCount) const;
 
     void addDeferredImageBarrier(
       const VkImageMemoryBarrier2&      barrier);
