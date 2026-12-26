@@ -371,6 +371,48 @@ namespace dxvk {
             size_t                      imageCount);
 
     /**
+     * \brief Checks whether deferred stage slices can be flushed without a full flush
+     *
+     * Tests only deferred barriers (ignoring non-deferred pending barriers),
+     * matching \c flushDeferredStages.
+     * \param [in] memDstStageFilter Destination stages for deferred memory barriers
+     * \param [in] imgDstStageFilter Destination stages for deferred image barriers
+     * \param [in] images Optional list of image handles to match (null matches all)
+     * \param [in] imageCount Number of handles in \c images
+     * \returns \c true if \c flushDeferredStages will succeed cleanly
+     */
+    bool canFlushDeferredStages(
+            VkPipelineStageFlags2       memDstStageFilter,
+            VkPipelineStageFlags2       imgDstStageFilter,
+      const VkImage*                    images,
+            size_t                      imageCount) const {
+      return !hasUnsplittableDeferredBarriers(
+        memDstStageFilter, imgDstStageFilter, images, imageCount);
+    }
+
+    /**
+     * \brief Flushes only deferred destination stage slices in place
+     *
+     * Extracts and emits matching destination stage slices strictly from
+     * deferred barriers while leaving non-deferred pending barriers intact.
+     * Safe to call before beginning a deferred secondary-command-buffer render
+     * pass without disturbing barriers recorded for commands inside the pass.
+     * \param [in] list Command list
+     * \param [in] memDstStageFilter Destination stages for deferred memory barriers
+     * \param [in] imgDstStageFilter Destination stages for deferred image barriers
+     * \param [in] images Optional list of image handles to match (null matches all)
+     * \param [in] imageCount Number of handles in \c images
+     * \returns \c true if the slices were emitted cleanly, \c false if an
+     *    unsplittable deferred barrier prevents slicing
+     */
+    bool flushDeferredStages(
+      const Rc<DxvkCommandList>&        list,
+            VkPipelineStageFlags2       memDstStageFilter,
+            VkPipelineStageFlags2       imgDstStageFilter,
+      const VkImage*                    images,
+            size_t                      imageCount);
+
+    /**
      * \brief Flushes only the compute-relevant destination slice
      * \param [in] list Command list
      * \param [in] dstStageFilter Destination stages to synchronize now
@@ -595,6 +637,12 @@ namespace dxvk {
     }
 
     bool hasUnsplittableBarriers(
+            VkPipelineStageFlags2       memDstStageFilter,
+            VkPipelineStageFlags2       imgDstStageFilter,
+      const VkImage*                    images,
+            size_t                      imageCount) const;
+
+    bool hasUnsplittableDeferredBarriers(
             VkPipelineStageFlags2       memDstStageFilter,
             VkPipelineStageFlags2       imgDstStageFilter,
       const VkImage*                    images,

@@ -2249,6 +2249,10 @@ namespace dxvk {
 
     void flushAllDeferredWarBarriers();
 
+    bool hasDeferredImageBarrierForPipeline(
+      const DxvkPipelineBindings*     layout,
+            VkPipelineStageFlags2     imgDstStages) const;
+
     bool resourceHasAccess(
             DxvkBuffer&               buffer,
             VkDeviceSize              offset,
