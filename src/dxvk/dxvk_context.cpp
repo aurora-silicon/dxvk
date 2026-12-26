@@ -178,7 +178,11 @@ namespace dxvk {
 
 
   Rc<DxvkCommandList> DxvkContext::beginExternalRendering() {
-    // Flush and invalidate everything
+    // Flush and invalidate everything, including any unbound deferred clears
+    // so external Vulkan rendering observes up-to-date image contents.
+    if (!m_deferredClears.empty())
+      flushClears(false);
+
     endCurrentCommands();
     beginCurrentCommands();
 
@@ -196,7 +200,9 @@ namespace dxvk {
 
     auto subresources = backBuffer->getAvailableSubresources();
     bool hasPendingClear = findOverlappingDeferredClear(*backBuffer, subresources);
-    bool hasPendingWrite = resourceHasAccess(*backBuffer, subresources, DxvkAccess::Write, DxvkAccessOp::None);
+    bool hasPendingWrite = resourceHasAccess(*backBuffer, subresources, DxvkAccess::Write, DxvkAccessOp::None)
+      || m_execBarriers.hasDeferredImageBarrier(backBuffer->handle(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+      || m_execBarriers.hasDeferredMemoryStages(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     bool inNonDefaultLayout = false;
 
     for (const auto& e : m_nonDefaultLayoutImages) {
@@ -212,8 +218,10 @@ namespace dxvk {
       if (hasPendingClear)
         flushDeferredClear(*backBuffer, subresources);
 
-      if (hasPendingWrite)
+      if (hasPendingWrite) {
+        flushAllDeferredWarBarriers();
         flushBarriers();
+      }
 
       if (inNonDefaultLayout) {
         transitionImageLayout(DxvkCmdBuffer::ExecBuffer, *backBuffer, subresources,
@@ -253,6 +261,7 @@ namespace dxvk {
 
     endCurrentPass(true);
     flushDeferredClear(*backBuffer, subresources);
+    flushAllDeferredWarBarriers();
     flushBarriers();
     eraseNonDefaultImageLayout(*backBuffer);
 
@@ -303,6 +312,7 @@ namespace dxvk {
 
     endCurrentPass(true);
     flushDeferredClear(*backBuffer, subresources);
+    flushAllDeferredWarBarriers();
     flushBarriers();
     eraseNonDefaultImageLayout(*backBuffer);
 
@@ -1452,7 +1462,7 @@ namespace dxvk {
     // This is necessary because there are no resources
     // associated with the barrier to allow tracking.
     if (srcStages | dstStages) {
-      this->flushPreRasterWarBarriers();
+      this->flushAllDeferredWarBarriers();
       flushBarriers();
     }
   }
@@ -1678,9 +1688,11 @@ namespace dxvk {
     }
 
     // If there are any pending accesses that may involve
-    // layout transitions, ensure that they are done
-    if (resourceHasAccess(*image, image->getAvailableSubresources(), DxvkAccess::Write, DxvkAccessOp::None)) {
+    // layout transitions or deferred image barriers, ensure that they are done
+    if (resourceHasAccess(*image, image->getAvailableSubresources(), DxvkAccess::Write, DxvkAccessOp::None)
+     || m_execBarriers.hasDeferredImageBarrier(image->handle(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)) {
       endCurrentPass(true);
+      flushAllDeferredWarBarriers();
       flushBarriers();
     }
 
@@ -2643,7 +2655,7 @@ namespace dxvk {
   }
 
 
-  void DxvkContext::flushClears(
+  bool DxvkContext::flushClears(
           bool                      useRenderPass) {
     DxvkClearBatch clearBatch;
 
@@ -2666,9 +2678,13 @@ namespace dxvk {
          && !(m_state.gp.state.om.feedbackLoop() & clear.imageView->info().aspects))
           attachmentIndex = m_state.om.framebufferInfo.findAttachment(clear.imageView);
 
+        VkImageSubresourceRange clearSubresources = clear.imageView->imageSubresources();
+        clearSubresources.aspectMask &= clear.clearAspects | clear.discardAspects;
+
         bool shouldConsume = attachmentIndex >= 0
           || isBoundAsRenderTarget(*clear.imageView->image(), clear.imageView->imageSubresources())
-          || (layout && isImageAccessedByPipeline(*clear.imageView->image(), clear.imageView->imageSubresources(), layout));
+          || (layout && clearSubresources.aspectMask
+           && isImageAccessedByPipeline(*clear.imageView->image(), clearSubresources, layout));
 
         if (shouldConsume) {
           clearBatch.add(batchClear(clear.imageView, attachmentIndex,
@@ -2700,8 +2716,12 @@ namespace dxvk {
 
     flushDeferredImageDiscards(useRenderPass);
 
-    if (!clearBatch.empty())
+    if (!clearBatch.empty()) {
       performClears(clearBatch);
+      return true;
+    }
+
+    return false;
   }
 
 
@@ -2798,6 +2818,7 @@ namespace dxvk {
     auto matchesView = [&image, &subresources] (const Rc<DxvkImageView>& boundView) {
       return boundView
           && boundView->image() == &image
+          && (boundView->imageSubresources().aspectMask & subresources.aspectMask) != 0u
           && vk::checkSubresourceRangeOverlap(subresources, boundView->imageSubresources());
     };
 
@@ -2840,10 +2861,19 @@ namespace dxvk {
     const DxvkPipelineBindings*     layout) const {
     for (const auto& clear : m_deferredClears) {
       if (m_state.om.framebufferInfo.isFullSize(clear.imageView)
-       && m_state.om.framebufferInfo.findAttachment(clear.imageView) >= 0)
-        continue;
+       && !(m_state.gp.state.om.feedbackLoop() & clear.imageView->info().aspects)) {
+        int32_t attachmentIndex = m_state.om.framebufferInfo.findAttachment(clear.imageView);
 
-      if (isImageAccessedByPipeline(*clear.imageView->image(), clear.imageView->imageSubresources(), layout))
+        if (attachmentIndex >= 0
+         && m_state.om.framebufferInfo.isWritable(attachmentIndex, clear.clearAspects | clear.discardAspects))
+          continue;
+      }
+
+      VkImageSubresourceRange subresources = clear.imageView->imageSubresources();
+      subresources.aspectMask &= clear.clearAspects | clear.discardAspects;
+
+      if (subresources.aspectMask
+       && isImageAccessedByPipeline(*clear.imageView->image(), subresources, layout))
         return true;
     }
 
@@ -2862,7 +2892,11 @@ namespace dxvk {
     for (size_t srcIndex = 0u; srcIndex < m_deferredClears.size(); srcIndex++) {
       auto& clear = m_deferredClears[srcIndex];
 
-      if (isImageAccessedByPipeline(*clear.imageView->image(), clear.imageView->imageSubresources(), layout)) {
+      VkImageSubresourceRange subresources = clear.imageView->imageSubresources();
+      subresources.aspectMask &= clear.clearAspects | clear.discardAspects;
+
+      if (subresources.aspectMask
+       && isImageAccessedByPipeline(*clear.imageView->image(), subresources, layout)) {
         clearBatch.add(batchClear(clear.imageView, -1,
           clear.discardAspects, clear.clearAspects, clear.clearValue));
       } else {
@@ -3022,6 +3056,15 @@ namespace dxvk {
                                           | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT
                                           | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 
+      constexpr VkPipelineStageFlags2 AttachmentStages =
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+      if (m_execBarriers.hasDeferredMemoryStages(AttachmentStages)
+       || m_execBarriers.hasDeferredImageBarrier(dstImage->handle(), VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        continue;
+
       bool needsNewBackingStorage = false;
 
       if (dstImage->info().stages & graphicsStages) {
@@ -3072,6 +3115,23 @@ namespace dxvk {
         dstImage->resetTracking();
 
         m_cmd->track(std::move(oldStorage));
+      }
+
+      // Ensure any deferred WAR barrier against attachment writes completes
+      // before the folded render pass resolve writes the destination image.
+      if (m_deferredWar.attachmentWrite != 0u) {
+        VkMemoryBarrier2 warBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+        warBarrier.srcStageMask = m_deferredWar.attachmentWrite;
+        warBarrier.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT
+                                | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                                | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+        VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+        depInfo.memoryBarrierCount = 1u;
+        depInfo.pMemoryBarriers = &warBarrier;
+
+        m_cmd->cmdPipelineBarrier(DxvkCmdBuffer::ExecBuffer, &depInfo);
+        m_deferredWar.attachmentWrite = 0u;
       }
 
       // Record layout transition from default layout to attachment layout
@@ -5503,7 +5563,10 @@ namespace dxvk {
 
     // Check whether there are any hazards for the destination image,
     // and track the write access as necessary.
-    if (resourceHasAccess(dstImage, dstSubresource, dstOffset, extent, DxvkAccess::Write, DxvkAccessOp::None)
+    if (m_deferredWar.fragmentWrite != 0u
+     || m_execBarriers.hasDeferredMemoryStages(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+     || m_execBarriers.hasDeferredImageBarrier(dstImage.handle(), VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)
+     || resourceHasAccess(dstImage, dstSubresource, dstOffset, extent, DxvkAccess::Write, DxvkAccessOp::None)
      || resourceHasAccess(dstImage, dstSubresource, dstOffset, extent, DxvkAccess::Read, DxvkAccessOp::None)
      || findOverlappingDeferredClear(dstImage, vk::makeSubresourceRange(dstSubresource)))
       return false;
@@ -6828,20 +6891,31 @@ namespace dxvk {
         m_flags.set(DxvkContextFlag::GpRenderPassSuspended);
 
       // For unsynchronized passes, we have full barrier tracking info for all
-      // draws that were performed. Otherwise, emit a barrier to prevent hazards
-      // with resources that were not tracked due to perf reasons.
+      // draws that were performed. Otherwise, record a deferred write-after-read
+      // barrier (or flush immediately if shaders performed untracked writes) to
+      // prevent hazards with resources that were not individually tracked.
       if (!unsynchronized) {
         if (m_renderPassBarrierSrc.stages) {
-          accessMemory(DxvkCmdBuffer::ExecBuffer,
-            m_renderPassBarrierSrc.stages, m_renderPassBarrierSrc.access,
-            m_renderPassBarrierDst.stages, m_renderPassBarrierDst.access);
+          if (unlikely(m_renderPassBarrierSrc.access & vk::AccessWriteMask2)) {
+            accessMemory(DxvkCmdBuffer::ExecBuffer,
+              m_renderPassBarrierSrc.stages, m_renderPassBarrierSrc.access,
+              m_renderPassBarrierDst.stages, m_renderPassBarrierDst.access);
 
-          m_deferredPreRasterWarSrcStages |= m_renderPassBarrierSrc.stages;
-          m_renderPassBarrierSrc = DxvkGlobalPipelineBarrier();
+            m_deferredWar.preRasterWrite |= m_renderPassBarrierSrc.stages;
+            flushBarriers();
+          } else {
+            m_deferredWar.attachmentWrite |= m_renderPassBarrierSrc.stages;
+            m_deferredWar.fragmentWrite   |= m_renderPassBarrierSrc.stages;
+            m_deferredWar.preRasterWrite  |= m_renderPassBarrierSrc.stages;
+            m_deferredWar.computeWrite    |= m_renderPassBarrierSrc.stages;
+            m_deferredWar.transferWrite   |= m_renderPassBarrierSrc.stages;
+          }
         }
-
-        flushBarriers();
       }
+
+      // Clear accumulated per-pass stages unconditionally so an unsynchronized
+      // pass's side effects never leak into a later synchronized read-only pass.
+      m_renderPassBarrierSrc = DxvkGlobalPipelineBarrier();
 
       flushResolves();
 
@@ -6884,18 +6958,23 @@ namespace dxvk {
     const auto& depthAttachment = framebufferInfo.getDepthTarget();
 
     if (depthAttachment.view) {
-      VkImageLayout layout = depthAttachment.view->getLayout();
+      // Use the semantic view layout rather than getLayout() so that
+      // VK_KHR_unified_image_layouts (which reports GENERAL for every view)
+      // does not falsely advertise write access on read-only depth views or
+      // shader sampling stages on write-only depth attachments.
+      VkImageLayout viewLayout = depthAttachment.view->info().layout;
 
       VkPipelineStageFlags2 depthStages =
         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
         VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
       VkAccessFlags2 depthAccess = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
 
-      if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+      if (viewLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
         depthAccess |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
-      if (layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
-        depthStages |= m_device->getShaderPipelineStages();
+      if (viewLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        depthStages |= m_device->getShaderPipelineStages()
+                     & (vk::StagePreRasterShaderMask | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT);
         depthAccess |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       }
 
@@ -6948,11 +7027,27 @@ namespace dxvk {
       }
     }
 
-    // For regularly synchronized render passes, emit barriers here. We need to do this
-    // even if there are no layout transitions, since we don't track resource usage during
-    // render passes.
-    if (!m_flags.test(DxvkContextFlag::GpRenderPassUnsynchronized))
-      flushBarriers();
+    // For regularly synchronized render passes, emit graphics-relevant barriers
+    // here since we don't track read-only resource usage during the pass. Keep
+    // non-graphics stages (compute, transfer) and unused pre-raster image stages
+    // deferred until a subsequent draw or pass actually needs them.
+    if (!m_flags.test(DxvkContextFlag::GpRenderPassUnsynchronized)) {
+      VkPipelineStageFlags2 gfxMemDst =
+        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+        (m_device->getShaderPipelineStages() & vk::StagePreRasterShaderMask) |
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+
+      if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback))
+        gfxMemDst |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+
+      VkPipelineStageFlags2 gfxImgDst = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+      if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterImageAccess))
+        gfxImgDst |= m_device->getShaderPipelineStages() & vk::StagePreRasterShaderMask;
+
+      flushGraphicsBarriers(gfxMemDst, gfxImgDst);
+    }
 
     // Ignore clears, we should already have processed all of them.
     acquireResources(cmdBuffer, m_rtAccess.size(), m_rtAccess.data(), false);
@@ -6967,21 +7062,13 @@ namespace dxvk {
 
 
   bool DxvkContext::renderPassStartUnsynchronized() {
-    // Don't even try if there is a depth buffer bound, this is most likely
-    // either a shadow pass or an otherwise expensive main render pass.
-    //
-    // This will create some false positives, but that is okay.
-    if (m_state.om.framebufferInfo.getDepthTarget().view)
-      return false;
-
-    // Same for MSAA. This is actually necessary for correctness as well
-    // since handling render pass resolves gets all sorts of problematic,
-    // and those cases are currently not handled.
+    // Keep MSAA passes synchronized: handling deferred render pass resolves
+    // requires synchronized tracking. Single-sample passes (including depth
+    // passes such as shadow maps and depth pre-passes) can start unsynchronized
+    // so independent passes overlap and only flush when a real hazard occurs.
     if (m_state.gp.state.ms.sampleCount() > VK_SAMPLE_COUNT_1_BIT)
       return false;
 
-    // Otherwise, we are probably good. Post-processing and UI passes don't
-    // typically have a lot of draws, or a lot of resources per draw.
     return true;
   }
 
@@ -8999,9 +9086,6 @@ namespace dxvk {
 
   void DxvkContext::endComputePass() {
     m_flags.clr(DxvkContextFlag::CpComputePassActive);
-
-    if (unlikely(m_execBarriers.hasDeferredBarriers()))
-      this->flushBarriers();
   }
 
 
@@ -9011,6 +9095,7 @@ namespace dxvk {
     m_flags.clr(DxvkContextFlag::GpRenderPassSuspended);
 
     if (unlikely(!m_nonDefaultLayoutImages.empty())) {
+      this->flushAllDeferredWarBarriers();
       this->flushBarriers();
 
       this->restoreImageLayouts([] (DxvkImage& image) {
@@ -9031,21 +9116,27 @@ namespace dxvk {
       if (this->flushDeferredClearsForPipeline(m_state.cp.pipeline->getLayout())) {
         if (!m_flags.test(DxvkContextFlag::CpComputePassActive))
           this->beginComputePass();
+        else
+          m_descriptorState.dirtyStages(VK_SHADER_STAGE_COMPUTE_BIT);
       }
     }
 
     if (unlikely(!m_deferredDiscards.empty()) && m_state.cp.pipeline)
       this->eraseDeferredImageDiscardsForPipeline(m_state.cp.pipeline->getLayout());
 
+    VkPipelineStageFlags2 dstStages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    if (Indirect)
+      dstStages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+
+    bool hasComputeWrites = m_state.cp.pipeline->getLayout()->getReadWriteResources().bindingCount != 0u;
+    bool needsComputeWar = hasComputeWrites && (m_deferredWar.computeWrite != 0u);
     bool needsBarrier = this->checkComputeHazards<Indirect>();
-    bool needsIndirectDeferred = Indirect
-      && m_execBarriers.hasDeferredStages(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT);
+    bool needsDeferred = m_execBarriers.hasDeferredStages(dstStages);
 
-    if (needsBarrier || needsIndirectDeferred) {
-      VkPipelineStageFlags2 dstStages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-
-      if (Indirect)
-        dstStages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+    if (needsBarrier || needsDeferred || needsComputeWar) {
+      if (needsComputeWar)
+        this->flushDeferredWarStages(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
       this->flushComputeBarriers(dstStages);
 
@@ -9165,30 +9256,62 @@ namespace dxvk {
                   DxvkContextFlag::GpDirtyXfbBuffers);
     }
 
-    if (m_flags.any(DxvkContextFlag::GpRenderPassSideEffects,
-                    DxvkContextFlag::GpRenderPassUnsynchronized)
-     || m_state.gp.flags.any(DxvkGraphicsPipelineFlag::HasStorageDescriptors,
-                             DxvkGraphicsPipelineFlag::HasTransformFeedback,
-                             DxvkGraphicsPipelineFlag::HasPreRasterWrites)) {
-      // If either the current pipeline has side effects or if there are pending
-      // writes from previous draws, check for hazards. This also tracks any
-      // resources written for the first time, but does not emit any barriers
-      // on its own so calling this outside a render pass is safe. This also
-      // implicitly dirties all state for which we need to track resource access.
-      //
-      // If the render pass is currently unsynchronized, we need to manually
-      // flush barriers afterwards. We will have done full resource tracking,
-      // so skipping the global barrier is still fine in that case.
-      bool hasPreRasterWrites = m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterWrites);
-      bool needsPreRasterWar = hasPreRasterWrites && m_deferredPreRasterWarSrcStages;
+    bool checkHazards =
+      m_flags.any(DxvkContextFlag::GpRenderPassSideEffects,
+                  DxvkContextFlag::GpRenderPassUnsynchronized)
+      || m_state.gp.flags.any(DxvkGraphicsPipelineFlag::HasStorageDescriptors,
+                              DxvkGraphicsPipelineFlag::HasTransformFeedback,
+                              DxvkGraphicsPipelineFlag::HasPreRasterWrites);
 
-      if (this->checkGraphicsHazards<Indexed, Indirect>() || needsPreRasterWar) {
+    VkPipelineStageFlags2 preRasterShaderStages =
+      m_device->getShaderPipelineStages() & vk::StagePreRasterShaderMask;
+
+    VkPipelineStageFlags2 gfxMemDst =
+      VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+      preRasterShaderStages |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+    if (Indirect)
+      gfxMemDst |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+
+    if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback))
+      gfxMemDst |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+
+    VkPipelineStageFlags2 gfxImgDst = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+    if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterImageAccess))
+      gfxImgDst |= preRasterShaderStages;
+
+    bool hasPreRasterWrites = m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterWrites);
+    bool hasFragmentWrites = m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasFragmentWrites);
+    bool needsPreRasterWar = hasPreRasterWrites && (m_deferredWar.preRasterWrite != 0u);
+    bool needsFragmentWar = hasFragmentWrites && (m_deferredWar.fragmentWrite != 0u);
+    bool needsDeferredGfx = m_execBarriers.hasDeferredBarriers()
+      && (m_execBarriers.hasDeferredMemoryStages(gfxMemDst)
+       || m_execBarriers.hasDeferredImageStages(gfxImgDst));
+
+    if (checkHazards || needsDeferredGfx || needsPreRasterWar || needsFragmentWar) {
+      // Always evaluate checkGraphicsHazards when checkHazards is true so
+      // trackGfxStores() runs on writable shader/XFB resources.
+      bool hasHazard = checkHazards && this->checkGraphicsHazards<Indexed, Indirect>();
+
+      if (hasHazard || needsDeferredGfx || needsPreRasterWar || needsFragmentWar) {
         this->endCurrentPass(true);
 
-        if (hasPreRasterWrites)
-          this->flushPreRasterWarBarriers();
+        // Re-check m_deferredWar after endCurrentPass(true) because ending an
+        // active synchronized read-only render pass populates deferred WAR buckets.
+        VkPipelineStageFlags2 warWriteStages = 0u;
 
-        this->flushBarriers();
+        if (hasPreRasterWrites && m_deferredWar.preRasterWrite)
+          warWriteStages |= m_renderPassPreRasterWriteStages;
+
+        if (hasFragmentWrites && m_deferredWar.fragmentWrite)
+          warWriteStages |= VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+        if (warWriteStages)
+          this->flushDeferredWarStages(warWriteStages);
+
+        this->flushGraphicsBarriers(gfxMemDst | warWriteStages, gfxImgDst);
       }
 
       // The render pass flag gets reset when the render pass ends, so set it late
@@ -9197,15 +9320,22 @@ namespace dxvk {
         m_flags.set(DxvkContextFlag::GpRenderPassSideEffects);
 
       if (m_flags.test(DxvkContextFlag::GpRenderPassUnsynchronized)) {
-        // In case we entered an unsynchronized render pass with no pending writes,
-        // i.e. if we issued a barrier before the pass, we can trivially revert the
-        // pass to the regularly synchronized mode if the render pass happens to be
-        // big. This isn't common, but Ashes of the Singularity hits this case.
-        //
-        // Doing this is safe even in case shader writes are used, because we keep
-        // the actual tracking info intact. On the other hand, we cannot safely do
-        // this if there are any pending writes without issuing a barrier.
-        if ((++m_unsynchronizedDrawCount == MaxUnsynchronizedDraws) && !m_execBarriers.hasPendingAccess(vk::AccessWriteMask2))
+        // Revert to regularly synchronized mode for large render passes once
+        // no non-deferred pending writes target any graphics draw stage. Any
+        // remaining deferred barriers are already checked on every draw via
+        // needsDeferredGfx regardless of pass synchronization mode.
+        VkPipelineStageFlags2 allGfxMemStages =
+          VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+          preRasterShaderStages |
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+          VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+          VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
+        VkPipelineStageFlags2 allGfxImgStages =
+          preRasterShaderStages |
+          VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+        if ((++m_unsynchronizedDrawCount >= MaxUnsynchronizedDraws)
+         && !m_execBarriers.hasPendingWriteForStages(allGfxMemStages, allGfxImgStages))
           m_flags.clr(DxvkContextFlag::GpRenderPassUnsynchronized);
       }
     }
@@ -9311,6 +9441,11 @@ namespace dxvk {
             case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: {
               if (slot.bufferView) {
                 if (checkEverything || slot.bufferView->buffer()->hasGfxStores()) {
+                  if constexpr (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                    if (checkEverything)
+                      slot.bufferView->buffer()->trackGfxStores();
+                  }
+
                   requiresBarrier = requiresBarrier || checkBufferViewBarrier<BindPoint>(
                     slot.bufferView, binding.getAccess(), binding.getAccessOp());
                 } else {
@@ -9322,6 +9457,11 @@ namespace dxvk {
             case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: {
               if (slot.imageView) {
                 if (checkEverything || slot.imageView->hasGfxStores()) {
+                  if constexpr (BindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+                    if (checkEverything)
+                      slot.imageView->image()->trackGfxStores();
+                  }
+
                   requiresBarrier = requiresBarrier || checkImageViewBarrier<BindPoint>(
                     slot.imageView, binding.getAccess(), binding.getAccessOp());
                 } else {
@@ -9335,14 +9475,14 @@ namespace dxvk {
           }
 
           // On compute, we may exit immediately since no additional tracking is required.
-          if (checkEverything && requiresBarrier)
-            return true;
+          if constexpr (BindPoint == VK_PIPELINE_BIND_POINT_COMPUTE) {
+            if (requiresBarrier)
+              return true;
+          }
         }
 
         // Once we've processed all written resources, we can exit on graphics as well.
-        // If we ever transition an unsynchronized pass to a synchronized pass, we will
-        // have to issue a barrier since we may have skipped per-resource store tracking.
-        if (!checkEverything && requiresBarrier)
+        if (requiresBarrier)
           return true;
       }
     }
@@ -10202,7 +10342,7 @@ namespace dxvk {
     prepareSharedImages();
 
     m_deferredDiscards.clear();
-    flushPreRasterWarBarriers();
+    flushAllDeferredWarBarriers();
 
     m_sdmaAcquires.finalize(m_cmd);
     m_sdmaBarriers.finalize(m_cmd);
@@ -10511,11 +10651,12 @@ namespace dxvk {
 
 
   void DxvkContext::prepareShaderReadableImages(bool renderPass) {
-    // Flush pending clears and emit barriers before potentially
-    // emitting layout transitions affecting the same images.
+    // Only emit barriers after flushClears when standalone clears actually
+    // executed; folded render-pass clears and kept unbound clears do not
+    // require an eager global barrier flush before acquireRenderTargets().
     if (!m_deferredClears.empty()) {
-      flushClears(renderPass);
-      flushBarriers();
+      if (flushClears(renderPass))
+        flushBarriers();
     } else if (!m_deferredDiscards.empty()) {
       flushDeferredImageDiscards(renderPass);
     }
@@ -10524,6 +10665,7 @@ namespace dxvk {
     // more granular for tilers as necessary. When changing this, we will
     // also need to ensure that we don't keep destroyed images alive.
     if (!m_nonDefaultLayoutImages.empty()) {
+      flushAllDeferredWarBarriers();
       flushBarriers();
 
       restoreImageLayouts([] (DxvkImage& image) {
@@ -10545,8 +10687,10 @@ namespace dxvk {
     for (const auto& image : imagesToClear)
       flushDeferredClear(*image, image->getAvailableSubresources());
 
-    if (!imagesToClear.empty())
+    if (!imagesToClear.empty() || !m_nonDefaultLayoutImages.empty()) {
+      flushAllDeferredWarBarriers();
       flushBarriers();
+    }
 
     restoreImageLayouts([] (DxvkImage& image) {
       return image.info().shared;
@@ -10653,9 +10797,6 @@ namespace dxvk {
     }
 
     if (cmdBuffer == DxvkCmdBuffer::ExecBuffer) {
-      if (unlikely(m_execBarriers.hasDeferredBarriers()))
-        needsFlush = true;
-
       if (flushClears) {
         // If we need to flush any clears, we need to so *before* modifying any
         // global state since clears themselves may need to issue barriers.
@@ -10671,6 +10812,7 @@ namespace dxvk {
     // out-of-order command buffer in order to avoid additional barriers.
     bool promoteTransitions = m_imageLayoutTransitions.empty();
     bool isSdma = cmdBuffer == DxvkCmdBuffer::SdmaBarriers;
+    bool hasBuffers = false;
 
     // Flush any barriers affecting the resources
     VkPipelineStageFlags2 srcStages = 0u;
@@ -10679,21 +10821,36 @@ namespace dxvk {
     VkAccessFlags2 srcAccess = 0u;
     VkAccessFlags2 dstAccess = 0u;
 
+    VkPipelineStageFlags2 batchStages = 0u;
+    VkPipelineStageFlags2 batchWriteStages = 0u;
+    small_vector<VkImage, MaxNumRenderTargets + 1u> batchImages;
+
     for (size_t i = 0u; i < count; i++) {
       const auto& e = batch[i];
+
+      batchStages |= e.stages;
+
+      if ((e.access & vk::AccessWriteMask2) || e.discard)
+        batchWriteStages |= e.stages;
 
       DxvkAccess access = (e.access & vk::AccessWriteMask2)
         ? DxvkAccess::Write
         : DxvkAccess::Read;
 
       if (e.buffer) {
-        if (!needsFlush) {
-          needsFlush = resourceHasAccess(*e.buffer, e.bufferOffset, e.bufferSize,
-            DxvkAccess::Write, DxvkAccessOp::None);
+        hasBuffers = true;
 
-          if (!needsFlush && (e.access & vk::AccessWriteMask2)) {
+        if (!needsFlush) {
+          needsFlush = m_execBarriers.hasDeferredMemoryStages(e.stages);
+
+          if (!needsFlush) {
             needsFlush = resourceHasAccess(*e.buffer, e.bufferOffset, e.bufferSize,
-              DxvkAccess::Read, DxvkAccessOp::None);
+              DxvkAccess::Write, DxvkAccessOp::None);
+
+            if (!needsFlush && (e.access & vk::AccessWriteMask2)) {
+              needsFlush = resourceHasAccess(*e.buffer, e.bufferOffset, e.bufferSize,
+                DxvkAccess::Read, DxvkAccessOp::None);
+            }
           }
         }
 
@@ -10708,9 +10865,14 @@ namespace dxvk {
 
         m_cmd->track(e.buffer, access);
       } else if (e.image) {
+        batchImages.push_back(e.image->handle());
+
         if (!needsFlush) {
-          if (!e.imageExtent.width) {
-            if (!needsFlush) {
+          needsFlush = m_execBarriers.hasDeferredMemoryStages(e.stages)
+                    || m_execBarriers.hasDeferredImageBarrier(e.image->handle(), e.stages);
+
+          if (!needsFlush) {
+            if (!e.imageExtent.width) {
               needsFlush = resourceHasAccess(*e.image, e.imageSubresources,
                 DxvkAccess::Write, DxvkAccessOp::None);
 
@@ -10718,16 +10880,16 @@ namespace dxvk {
                 needsFlush = resourceHasAccess(*e.image, e.imageSubresources,
                   DxvkAccess::Read, DxvkAccessOp::None);
               }
-            }
-          } else {
-            VkImageSubresourceLayers layers = vk::pickSubresourceLayers(e.imageSubresources, 0u);
+            } else {
+              VkImageSubresourceLayers layers = vk::pickSubresourceLayers(e.imageSubresources, 0u);
 
-            needsFlush = resourceHasAccess(*e.image, layers,
-              e.imageOffset, e.imageExtent, DxvkAccess::Write, DxvkAccessOp::None);
-
-            if (!needsFlush && (e.access & vk::AccessWriteMask2)) {
               needsFlush = resourceHasAccess(*e.image, layers,
-                e.imageOffset, e.imageExtent, DxvkAccess::Read, DxvkAccessOp::None);
+                e.imageOffset, e.imageExtent, DxvkAccess::Write, DxvkAccessOp::None);
+
+              if (!needsFlush && (e.access & vk::AccessWriteMask2)) {
+                needsFlush = resourceHasAccess(*e.image, layers,
+                  e.imageOffset, e.imageExtent, DxvkAccess::Read, DxvkAccessOp::None);
+              }
             }
           }
         }
@@ -10755,6 +10917,41 @@ namespace dxvk {
       }
     }
 
+    constexpr VkPipelineStageFlags2 AttachmentStages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+    constexpr VkPipelineStageFlags2 GraphicsShaderStages =
+      vk::StagePreRasterShaderMask |
+      VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+
+    if (cmdBuffer == DxvkCmdBuffer::ExecBuffer && batchWriteStages) {
+      bool hasWar = false;
+
+      if (batchWriteStages & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)) {
+        hasWar = (m_deferredWar.attachmentWrite | m_deferredWar.fragmentWrite |
+                  m_deferredWar.preRasterWrite | m_deferredWar.computeWrite |
+                  m_deferredWar.transferWrite) != 0u;
+      } else {
+        if ((batchWriteStages & AttachmentStages) && m_deferredWar.attachmentWrite)
+          hasWar = true;
+        if ((batchWriteStages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) && m_deferredWar.fragmentWrite)
+          hasWar = true;
+        if ((batchWriteStages & m_renderPassPreRasterWriteStages) && m_deferredWar.preRasterWrite)
+          hasWar = true;
+        if ((batchWriteStages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) && m_deferredWar.computeWrite)
+          hasWar = true;
+        if ((batchWriteStages & VK_PIPELINE_STAGE_2_TRANSFER_BIT) && m_deferredWar.transferWrite)
+          hasWar = true;
+      }
+
+      if (hasWar) {
+        flushDeferredWarStages(batchWriteStages);
+        needsFlush = true;
+      }
+    }
+
     // If the resource can be accessed in ways that regular barriers
     // don't handle, emit a global memory barrier to sort it out
     if (unlikely(srcStages | dstStages)) {
@@ -10762,8 +10959,45 @@ namespace dxvk {
       needsFlush = true;
     }
 
-    if (cmdBuffer == DxvkCmdBuffer::ExecBuffer && needsFlush)
-      flushBarriers();
+    if (cmdBuffer == DxvkCmdBuffer::ExecBuffer && needsFlush) {
+      VkPipelineStageFlags2 flushStageMask = batchStages | dstStages;
+
+      if (!hasBuffers && flushStageMask && !(flushStageMask & ~AttachmentStages)) {
+        if (!m_execBarriers.flushTrackedStages(m_cmd,
+              AttachmentStages, AttachmentStages,
+              batchImages.data(), batchImages.size()))
+          flushBarriers();
+      } else if (!hasBuffers && flushStageMask && !(flushStageMask & ~(AttachmentStages | GraphicsShaderStages))) {
+        VkPipelineStageFlags2 shaderStages = flushStageMask & GraphicsShaderStages;
+
+        if (!m_execBarriers.flushTrackedStages(m_cmd,
+              AttachmentStages, AttachmentStages,
+              batchImages.data(), batchImages.size())
+         || !m_execBarriers.flushTrackedStages(m_cmd,
+              shaderStages, shaderStages,
+              batchImages.data(), batchImages.size()))
+          flushBarriers();
+      } else if (flushStageMask == VK_PIPELINE_STAGE_2_TRANSFER_BIT) {
+        if (!m_execBarriers.flushTrackedStages(m_cmd,
+              VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+              VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+              hasBuffers ? nullptr : batchImages.data(),
+              hasBuffers ? 0u : batchImages.size()))
+          flushBarriers();
+      } else if (flushStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) {
+        if (!m_execBarriers.flushTrackedStages(m_cmd,
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+              VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+              hasBuffers ? nullptr : batchImages.data(),
+              hasBuffers ? 0u : batchImages.size()))
+          flushBarriers();
+      } else {
+        if (flushStageMask & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
+          flushAllDeferredWarBarriers();
+
+        flushBarriers();
+      }
+    }
 
     // Move layout transitions and discards to init command buffer if possible
     if (cmdBuffer == DxvkCmdBuffer::ExecBuffer && promoteTransitions)
@@ -11330,25 +11564,76 @@ namespace dxvk {
   }
 
 
-  void DxvkContext::flushComputeBarriers(
-          VkPipelineStageFlags2     dstStages) {
-    m_execBarriers.flushCompute(m_cmd, dstStages);
+  void DxvkContext::flushGraphicsBarriers(
+          VkPipelineStageFlags2     memDstStages,
+          VkPipelineStageFlags2     imgDstStages) {
+    m_execBarriers.flushStages(m_cmd, memDstStages, imgDstStages);
     m_barrierTracker.clear();
 
     m_flags.clr(DxvkContextFlag::ForceWriteAfterWriteSync);
   }
 
 
-  void DxvkContext::flushPreRasterWarBarriers() {
-    if (m_deferredPreRasterWarSrcStages) {
+  void DxvkContext::flushComputeBarriers(
+          VkPipelineStageFlags2     dstStages) {
+    m_execBarriers.flushStages(m_cmd, dstStages, dstStages);
+    m_barrierTracker.clear();
+
+    m_flags.clr(DxvkContextFlag::ForceWriteAfterWriteSync);
+  }
+
+
+  void DxvkContext::flushDeferredWarStages(
+          VkPipelineStageFlags2     writeStages) {
+    constexpr VkPipelineStageFlags2 AttachmentStages =
+      VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+      VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+      VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+    bool allStages = (writeStages & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT) != 0u;
+    bool allGraphics = allStages || ((writeStages & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT) != 0u);
+
+    if ((allGraphics || (writeStages & AttachmentStages)) && m_deferredWar.attachmentWrite) {
+      accessMemory(DxvkCmdBuffer::ExecBuffer,
+        m_deferredWar.attachmentWrite, 0u,
+        AttachmentStages, 0u);
+      m_deferredWar.attachmentWrite = 0u;
+    }
+
+    if ((allGraphics || (writeStages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT)) && m_deferredWar.fragmentWrite) {
+      accessMemory(DxvkCmdBuffer::ExecBuffer,
+        m_deferredWar.fragmentWrite, 0u,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0u);
+      m_deferredWar.fragmentWrite = 0u;
+    }
+
+    if ((allGraphics || (writeStages & m_renderPassPreRasterWriteStages)) && m_deferredWar.preRasterWrite) {
       if (m_renderPassPreRasterWriteStages) {
         accessMemory(DxvkCmdBuffer::ExecBuffer,
-          m_deferredPreRasterWarSrcStages, 0u,
+          m_deferredWar.preRasterWrite, 0u,
           m_renderPassPreRasterWriteStages, 0u);
       }
-
-      m_deferredPreRasterWarSrcStages = 0u;
+      m_deferredWar.preRasterWrite = 0u;
     }
+
+    if ((allStages || (writeStages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)) && m_deferredWar.computeWrite) {
+      accessMemory(DxvkCmdBuffer::ExecBuffer,
+        m_deferredWar.computeWrite, 0u,
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, 0u);
+      m_deferredWar.computeWrite = 0u;
+    }
+
+    if ((allStages || (writeStages & VK_PIPELINE_STAGE_2_TRANSFER_BIT)) && m_deferredWar.transferWrite) {
+      accessMemory(DxvkCmdBuffer::ExecBuffer,
+        m_deferredWar.transferWrite, 0u,
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0u);
+      m_deferredWar.transferWrite = 0u;
+    }
+  }
+
+
+  void DxvkContext::flushAllDeferredWarBarriers() {
+    flushDeferredWarStages(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
   }
 
 
