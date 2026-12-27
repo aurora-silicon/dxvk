@@ -28,8 +28,9 @@ namespace dxvk {
    * \brief Descriptor range properties
    */
   struct DxvkDescriptorUpdateRange {
-    /** Descriptor offset, in bytes */
-    uint16_t dstOffset        = 0u;
+    /** Byte offset within the set. With 128-byte image descriptors,
+     *  a merged graphics set can exceed 64 KiB. */
+    uint32_t dstOffset        = 0u;
     /** First source descriptor to read */
     uint16_t srcIndex         = 0u;
     /** Number of descriptors to copy */
