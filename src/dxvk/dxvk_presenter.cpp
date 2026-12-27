@@ -102,7 +102,12 @@ namespace dxvk {
     if ((m_acquireStatus == VK_NOT_READY || m_acquireStatus == VK_TIMEOUT) && m_swapchain) {
       PresenterSync& sync = m_semaphores.at(m_frameIndex);
 
-      waitForSwapchainFence(sync);
+      VkResult fenceStatus = waitForSwapchainFence(sync);
+
+      if (fenceStatus == VK_ERROR_DEVICE_LOST) {
+        m_acquireStatus = fenceStatus;
+        return m_acquireStatus;
+      }
 
       m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
         m_swapchain, std::numeric_limits<uint64_t>::max(),
@@ -194,7 +199,7 @@ namespace dxvk {
 
     // Set dynamic present mode for the next frame if possible
     if (!m_dynamicModes.empty()) {
-      auto mode = m_dynamicModes.at(m_preferredSyncInterval ? 1u : 0u);
+      auto mode = m_dynamicModes.at(m_preferredSyncInterval.load(std::memory_order_relaxed) ? 1u : 0u);
 
       if (m_presentMode != mode) {
         m_presentMode = mode;
@@ -359,18 +364,29 @@ namespace dxvk {
 
     pushFrame(frame);
 
-    // On a successful present, try to acquire next image already, in
-    // order to hide potential delays from the application thread.
+    // On a successful present, opportunistically acquire the next image
+    // without blocking so available images still avoid extra acquire work
+    // on the application or CS thread, while present-fence or compositor
+    // backpressure never stalls the submission queue.
+    bool acquireDeviceLost = false;
+
     if (status == VK_SUCCESS) {
       PresenterSync& nextSync = m_semaphores.at(m_frameIndex);
-      waitForSwapchainFence(nextSync);
+      VkResult fenceStatus = tryWaitForSwapchainFence(nextSync);
 
-      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
-        m_swapchain, std::numeric_limits<uint64_t>::max(),
-        nextSync.acquire, VK_NULL_HANDLE, &m_imageIndex);
+      if (fenceStatus == VK_SUCCESS) {
+        m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+          m_swapchain, 0ull,
+          nextSync.acquire, VK_NULL_HANDLE, &m_imageIndex);
 
-      if (m_acquireStatus == VK_ERROR_DEVICE_LOST)
-        m_device->notifyDeviceLost();
+        if (m_acquireStatus == VK_TIMEOUT)
+          m_acquireStatus = VK_NOT_READY;
+        else if (m_acquireStatus == VK_ERROR_DEVICE_LOST)
+          acquireDeviceLost = true;
+      } else if (fenceStatus == VK_ERROR_DEVICE_LOST) {
+        m_acquireStatus = VK_ERROR_DEVICE_LOST;
+        acquireDeviceLost = true;
+      }
     }
 
     // Recreate the swapchain on the next acquire, even if we get suboptimal.
@@ -385,6 +401,9 @@ namespace dxvk {
 
     m_presentPending = false;
     m_presentRepaint = false;
+
+    if (acquireDeviceLost)
+      m_device->notifyDeviceLost();
 
     m_surfaceCond.notify_all();
     return status;
@@ -632,17 +651,20 @@ namespace dxvk {
 
 
   void Presenter::setSyncInterval(uint32_t syncInterval) {
-    std::lock_guard lock(m_surfaceMutex);
-
     // Normalize sync interval for present modes. We currently
     // cannot support anything other than 1 natively anyway.
     syncInterval = std::min(syncInterval, 1u);
 
-    if (m_preferredSyncInterval != syncInterval) {
-      m_preferredSyncInterval = syncInterval;
+    if (m_preferredSyncInterval.load(std::memory_order_acquire) == syncInterval)
+      return;
 
+    std::lock_guard lock(m_surfaceMutex);
+
+    if (m_preferredSyncInterval.load(std::memory_order_relaxed) != syncInterval) {
       if (m_dynamicModes.empty())
         m_dirtySwapchain = true;
+
+      m_preferredSyncInterval.store(syncInterval, std::memory_order_release);
     }
   }
 
@@ -847,7 +869,8 @@ namespace dxvk {
     if ((status = getSupportedPresentModes(modes)))
       return status;
 
-    m_presentMode = pickPresentMode(modes.size(), modes.data(), m_preferredSyncInterval);
+    m_presentMode = pickPresentMode(modes.size(), modes.data(),
+      m_preferredSyncInterval.load(std::memory_order_relaxed));
 
     // Check whether we can change present modes dynamically. This may
     // influence the image count as well as further swap chain creation.
@@ -2211,10 +2234,10 @@ namespace dxvk {
   }
 
 
-  void Presenter::waitForSwapchainFence(
+  VkResult Presenter::waitForSwapchainFence(
           PresenterSync&            sync) {
     if (!sync.fenceSignaled)
-      return;
+      return VK_SUCCESS;
 
     VkResult vr = m_vkd->vkWaitForFences(m_vkd->device(),
       1, &sync.fence, VK_TRUE, ~0ull);
@@ -2225,11 +2248,47 @@ namespace dxvk {
       if (vr)
         Logger::err(str::format("Presenter: Failed to wait for WSI fence: ", vr));
 
-      if ((vr = m_vkd->vkResetFences(m_vkd->device(), 1, &sync.fence)))
-        Logger::err(str::format("Presenter: Failed to reset WSI fence: ", vr));
+      if ((vr = m_vkd->vkResetFences(m_vkd->device(), 1, &sync.fence))) {
+        if (vr == VK_ERROR_DEVICE_LOST)
+          m_device->notifyDeviceLost();
+        else
+          Logger::err(str::format("Presenter: Failed to reset WSI fence: ", vr));
+      }
     }
 
     sync.fenceSignaled = VK_FALSE;
+    return vr;
+  }
+
+
+  VkResult Presenter::tryWaitForSwapchainFence(
+          PresenterSync&            sync) {
+    if (!sync.fenceSignaled)
+      return VK_SUCCESS;
+
+    VkResult vr = m_vkd->vkGetFenceStatus(m_vkd->device(), sync.fence);
+
+    if (vr == VK_NOT_READY)
+      return VK_NOT_READY;
+
+    if (vr == VK_ERROR_DEVICE_LOST) {
+      sync.fenceSignaled = VK_FALSE;
+      return VK_ERROR_DEVICE_LOST;
+    }
+
+    if (vr != VK_SUCCESS) {
+      Logger::err(str::format("Presenter: Failed to query WSI fence status: ", vr));
+      return vr;
+    }
+
+    vr = m_vkd->vkResetFences(m_vkd->device(), 1, &sync.fence);
+
+    if (vr == VK_SUCCESS || vr == VK_ERROR_DEVICE_LOST)
+      sync.fenceSignaled = VK_FALSE;
+    else
+      Logger::err(str::format("Presenter: Failed to reset WSI fence: ", vr));
+
+    return vr;
   }
 
 

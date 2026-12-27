@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <optional>
 #include <queue>
@@ -413,7 +414,7 @@ namespace dxvk {
     VkExtent2D                  m_preferredExtent = { };
     VkSurfaceFormatKHR          m_preferredFormat = { };
     VkImageUsageFlags           m_preferredUsage = 0u;
-    uint32_t                    m_preferredSyncInterval = 1u;
+    std::atomic<uint32_t>       m_preferredSyncInterval = { 1u };
 
     bool                        m_calibrationWarned = false;
     bool                        m_calibrationFailed = false;
@@ -570,7 +571,10 @@ namespace dxvk {
 
     void destroyLatencySemaphore();
 
-    void waitForSwapchainFence(
+    VkResult waitForSwapchainFence(
+            PresenterSync&            sync);
+
+    VkResult tryWaitForSwapchainFence(
             PresenterSync&            sync);
 
     void pushFrame(const PresenterFrame& frame);
