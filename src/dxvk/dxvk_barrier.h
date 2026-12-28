@@ -292,6 +292,18 @@ namespace dxvk {
 
 
   /**
+   * \brief Per-image destination stage filter
+   *
+   * Associates a Vulkan image handle with the exact destination
+   * pipeline stages accessed by the upcoming draw or dispatch.
+   */
+  struct DxvkImageStageFilter {
+    VkImage               image     = VK_NULL_HANDLE;
+    VkPipelineStageFlags2 dstStages = 0u;
+  };
+
+
+  /**
    * \brief Barrier batch
    *
    * Simple helper class to accumulate barriers that can then
@@ -347,6 +359,25 @@ namespace dxvk {
       const Rc<DxvkCommandList>&        list,
             VkPipelineStageFlags2       memDstStageFilter,
             VkPipelineStageFlags2       imgDstStageFilter);
+
+    /**
+     * \brief Flushes memory stages and per-image destination stage slices
+     *
+     * Emits memory barriers narrowed to \c memDstStageFilter and extracts
+     * per-image destination stage slices only for images present in
+     * \c imageFilters. All remaining image barriers and stages are moved
+     * into the deferred batch; passing \c imageFilterCount == 0 defers
+     * every pending image barrier without emitting any image slice.
+     * \param [in] list Command list
+     * \param [in] memDstStageFilter Destination stages for memory barriers
+     * \param [in] imageFilters Per-image destination stage filters
+     * \param [in] imageFilterCount Number of entries in \c imageFilters
+     */
+    void flushStages(
+      const Rc<DxvkCommandList>&        list,
+            VkPipelineStageFlags2       memDstStageFilter,
+      const DxvkImageStageFilter*       imageFilters,
+            size_t                      imageFilterCount);
 
     /**
      * \brief Flushes tracked destination stage slices without clearing unrelated barriers
@@ -437,6 +468,14 @@ namespace dxvk {
     bool hasDeferredBarriers() const {
       return (m_deferredMemoryBarrier.srcStageMask | m_deferredMemoryBarrier.dstStageMask) != 0u
           || !m_deferredImageBarriers.empty();
+    }
+
+    /**
+     * \brief Checks whether any pending or deferred image barriers exist
+     * \returns \c true if any image barriers are queued
+     */
+    bool hasImageBarriers() const {
+      return !m_imageBarriers.empty() || !m_deferredImageBarriers.empty();
     }
 
     /**
@@ -641,6 +680,11 @@ namespace dxvk {
             VkPipelineStageFlags2       imgDstStageFilter,
       const VkImage*                    images,
             size_t                      imageCount) const;
+
+    bool hasUnsplittableBarriers(
+            VkPipelineStageFlags2       memDstStageFilter,
+      const DxvkImageStageFilter*       imageFilters,
+            size_t                      imageFilterCount) const;
 
     bool hasUnsplittableDeferredBarriers(
             VkPipelineStageFlags2       memDstStageFilter,

@@ -4925,7 +4925,7 @@ namespace dxvk {
     } else {
       // Make sure the render pass is active so
       // that we can actually perform the clear
-      this->beginRenderPass();
+      this->beginRenderPass(false);
 
       if (findOverlappingDeferredClear(*imageView->image(), imageView->imageSubresources()))
         flushClearsInline();
@@ -6836,7 +6836,7 @@ namespace dxvk {
   }
 
 
-  void DxvkContext::beginRenderPass() {
+  void DxvkContext::beginRenderPass(bool forDraw) {
     if (!m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
       if (unlikely(m_features.test(DxvkContextFeature::DebugUtils)))
         popDebugRegion(util::DxvkDebugLabelType::InternalBarrierControl);
@@ -6883,7 +6883,8 @@ namespace dxvk {
 
       this->renderPassBindFramebuffer(
         m_state.om.framebufferInfo,
-        m_state.om.renderPassOps);
+        m_state.om.renderPassOps,
+        forDraw);
 
       // Don't discard image contents if we have
       // to spill the current render pass
@@ -6980,8 +6981,11 @@ namespace dxvk {
 
   void DxvkContext::acquireRenderTargets(
     const DxvkFramebufferInfo&  framebufferInfo,
-          DxvkRenderPassOps&    ops) {
+          DxvkRenderPassOps&    ops,
+          bool                  forDraw) {
     m_rtAccess.clear();
+    m_rtAccessSlot.clear();
+    m_rtTransitionMask = 0u;
 
     // Try to perform the layout transitions on the init command buffer to avoid
     // unnecessary synchronization, especially around unsynchronized render passes
@@ -7033,6 +7037,7 @@ namespace dxvk {
         preserveAspects &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
 
       m_rtAccess.emplace_back(*depthAttachment.view, depthStages, depthAccess, !preserveAspects);
+      m_rtAccessSlot.push_back(-1);
 
       if (!prepareOutOfOrderTransition(*depthAttachment.view->image()))
         cmdBuffer = DxvkCmdBuffer::ExecBuffer;
@@ -7056,16 +7061,19 @@ namespace dxvk {
                     || ops.colorOps[i].loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
         m_rtAccess.emplace_back(*colorAttachment.view, colorStages, colorAccess, discard);
+        m_rtAccessSlot.push_back(int8_t(i));
 
         if (!prepareOutOfOrderTransition(*colorAttachment.view->image()))
           cmdBuffer = DxvkCmdBuffer::ExecBuffer;
       }
     }
 
-    // For regularly synchronized render passes, emit graphics-relevant barriers
-    // here since we don't track read-only resource usage during the pass. Keep
-    // non-graphics stages (compute, transfer) and unused pre-raster image stages
-    // deferred until a subsequent draw or pass actually needs them.
+    // For regularly synchronized render passes, flush graphics memory barriers
+    // and only the image-stage slices actually bound to the upcoming draw.
+    // Remaining pending image barriers move into the deferred batch and are
+    // checked per-draw via hasDeferredImageBarrierForPipeline, keeping prior
+    // pass attachments free of spurious shader barriers so tilers can merge
+    // consecutive passes (including MSAA) in tile memory.
     if (!m_flags.test(DxvkContextFlag::GpRenderPassUnsynchronized)) {
       VkPipelineStageFlags2 gfxMemDst =
         VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
@@ -7076,16 +7084,84 @@ namespace dxvk {
       if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasTransformFeedback))
         gfxMemDst |= VK_PIPELINE_STAGE_2_TRANSFORM_FEEDBACK_BIT_EXT;
 
-      VkPipelineStageFlags2 gfxImgDst = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+      if (forDraw) {
+        VkPipelineStageFlags2 gfxImgDst = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
 
-      if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterImageAccess))
-        gfxImgDst |= m_device->getShaderPipelineStages() & vk::StagePreRasterShaderMask;
+        if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterImageAccess))
+          gfxImgDst |= m_device->getShaderPipelineStages() & vk::StagePreRasterShaderMask;
 
-      flushGraphicsBarriers(gfxMemDst, gfxImgDst);
+        const DxvkPipelineBindings* layout = (!m_flags.test(DxvkContextFlag::GpDirtyPipeline) && m_state.gp.pipeline)
+          ? m_state.gp.pipeline->getLayout()
+          : nullptr;
+
+        flushGraphicsBarriers(gfxMemDst, gfxImgDst, layout, true);
+      } else {
+        flushGraphicsBarriers(gfxMemDst, 0u, nullptr, true);
+      }
     }
 
     // Ignore clears, we should already have processed all of them.
-    acquireResources(cmdBuffer, m_rtAccess.size(), m_rtAccess.data(), false);
+    acquireResources(cmdBuffer, m_rtAccess.size(), m_rtAccess.data(), false, &m_rtTransitionMask);
+  }
+
+
+  void DxvkContext::narrowRenderTargetReleaseAccess() {
+    const auto& renderingInfo = m_state.om.renderingInfo;
+
+    size_t dstIndex = 0u;
+
+    for (size_t srcIndex = 0u; srcIndex < m_rtAccess.size(); srcIndex++) {
+      auto entry = m_rtAccess[srcIndex];
+
+      // Preserve the full scope if acquireResources queued a layout transition
+      // for this attachment so the transition chains into subsequent consumers.
+      if (srcIndex < 32u && !(m_rtTransitionMask & (1u << srcIndex))) {
+        int8_t slot = m_rtAccessSlot[srcIndex];
+
+        if (slot < 0) {
+          const auto* pDepth = renderingInfo.rendering.pDepthAttachment;
+          const auto* pStencil = renderingInfo.rendering.pStencilAttachment;
+
+          bool dsWritten = (pDepth && pDepth->storeOp != VK_ATTACHMENT_STORE_OP_NONE)
+                        || (pStencil && pStencil->storeOp != VK_ATTACHMENT_STORE_OP_NONE);
+          bool dsRead = (pDepth && (pDepth->loadOp != VK_ATTACHMENT_LOAD_OP_NONE
+                                 || (pDepth->resolveImageView && pDepth->resolveMode != VK_RESOLVE_MODE_NONE)))
+                     || (pStencil && (pStencil->loadOp != VK_ATTACHMENT_LOAD_OP_NONE
+                                   || (pStencil->resolveImageView && pStencil->resolveMode != VK_RESOLVE_MODE_NONE)));
+
+          if (!dsWritten)
+            entry.access &= ~VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+
+          if (!dsWritten && !dsRead) {
+            entry.access &= ~VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+            entry.stages &= ~(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+                            | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT);
+          }
+        } else {
+          const auto& colorInfo = renderingInfo.color[uint32_t(slot)];
+
+          bool colorWritten = colorInfo.storeOp != VK_ATTACHMENT_STORE_OP_NONE;
+          bool colorRead = colorInfo.loadOp != VK_ATTACHMENT_LOAD_OP_NONE
+                        || (colorInfo.resolveImageView && colorInfo.resolveMode != VK_RESOLVE_MODE_NONE);
+
+          if (!colorWritten)
+            entry.access &= ~VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+
+          if (!colorWritten && !colorRead) {
+            entry.access &= ~VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+            entry.stages &= ~VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+          }
+        }
+      }
+
+      if (entry.stages != 0u) {
+        if (dstIndex < srcIndex)
+          m_rtAccess[dstIndex] = entry;
+        dstIndex += 1u;
+      }
+    }
+
+    m_rtAccess.resize(dstIndex);
   }
 
 
@@ -7093,6 +7169,8 @@ namespace dxvk {
     releaseResources(DxvkCmdBuffer::ExecBuffer, m_rtAccess.size(), m_rtAccess.data());
 
     m_rtAccess.clear();
+    m_rtAccessSlot.clear();
+    m_rtTransitionMask = 0u;
   }
 
 
@@ -7110,10 +7188,11 @@ namespace dxvk {
 
   void DxvkContext::renderPassBindFramebuffer(
     const DxvkFramebufferInfo&  framebufferInfo,
-          DxvkRenderPassOps&    ops) {
+          DxvkRenderPassOps&    ops,
+          bool                  forDraw) {
     const DxvkFramebufferSize fbSize = framebufferInfo.size();
 
-    acquireRenderTargets(framebufferInfo, ops);
+    acquireRenderTargets(framebufferInfo, ops, forDraw);
 
     m_state.om.attachmentMask.clear();
 
@@ -7154,6 +7233,8 @@ namespace dxvk {
            && colorTarget.view->info().format != colorTarget.view->image()->info().format) {
             colorInfo.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
+            m_state.om.attachmentMask.trackColorWrite(i);
+
             auto& clear = lateClears[lateClearCount++];
             clear.colorAttachment = i;
             clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -7166,6 +7247,7 @@ namespace dxvk {
         hasMipmappedRt |= colorTarget.view->image()->info().mipLevels > 1u;
 
         if ((colorTarget.view->image()->info().usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+         && (m_state.gp.state.om.feedbackLoop() & VK_IMAGE_ASPECT_COLOR_BIT)
          && m_device->features().khrUnifiedImageLayouts.unifiedImageLayouts) {
           auto& feedbackLoopInfo = m_state.om.renderingInfo.colorFeedbackLoop[i];
           feedbackLoopInfo = { VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT };
@@ -7213,6 +7295,7 @@ namespace dxvk {
       renderingInheritance.rasterizationSamples = depthTarget.view->image()->info().sampleCount;
 
       if ((depthTarget.view->image()->info().usage & VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT)
+       && (m_state.gp.state.om.feedbackLoop() & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
        && m_device->features().khrUnifiedImageLayouts.unifiedImageLayouts) {
         auto& feedbackLoopInfo = m_state.om.renderingInfo.depthStencilFeedbackLoop;
         feedbackLoopInfo = { VK_STRUCTURE_TYPE_ATTACHMENT_FEEDBACK_LOOP_INFO_EXT };
@@ -7350,6 +7433,7 @@ namespace dxvk {
       // Need information about clears, discards and resolve
       // to set up the final load and store ops for the pass
       finalizeLoadStoreOps();
+      narrowRenderTargetReleaseAccess();
 
       auto& renderingInfo = m_state.om.renderingInfo.rendering;
       m_cmd->cmdBeginRendering(DxvkCmdBuffer::ExecBuffer, &renderingInfo);
@@ -9185,16 +9269,21 @@ namespace dxvk {
     if (Indirect)
       dstStages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
 
-    bool hasComputeWrites = m_state.cp.pipeline->getLayout()->getReadWriteResources().bindingCount != 0u;
+    const auto* layout = m_state.cp.pipeline->getLayout();
+    bool hasComputeWrites = layout->getReadWriteResources().bindingCount != 0u;
     bool needsComputeWar = hasComputeWrites && (m_deferredWar.computeWrite != 0u);
     bool needsBarrier = this->checkComputeHazards<Indirect>();
-    bool needsDeferred = m_execBarriers.hasDeferredStages(dstStages);
+    bool needsDeferred = m_execBarriers.hasDeferredBarriers()
+      && (m_execBarriers.hasDeferredMemoryStages(dstStages)
+       || (m_execBarriers.hasDeferredImageStages(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)
+        && this->hasDeferredImageBarrierForPipeline(layout,
+             VK_SHADER_STAGE_COMPUTE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT)));
 
     if (needsBarrier || needsDeferred || needsComputeWar) {
       if (needsComputeWar)
         this->flushDeferredWarStages(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT);
 
-      this->flushComputeBarriers(dstStages);
+      this->flushComputeBarriers(dstStages, layout);
 
       // Dirty descriptors if this hasn't happened yet for
       // whatever reason in order to re-emit barriers
@@ -9338,6 +9427,7 @@ namespace dxvk {
     if (m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterImageAccess))
       gfxImgDst |= preRasterShaderStages;
 
+    const auto* layout = m_state.gp.pipeline->getLayout();
     bool hasPreRasterWrites = m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasPreRasterWrites);
     bool hasFragmentWrites = m_state.gp.flags.test(DxvkGraphicsPipelineFlag::HasFragmentWrites);
     bool needsPreRasterWar = hasPreRasterWrites && (m_deferredWar.preRasterWrite != 0u);
@@ -9345,7 +9435,8 @@ namespace dxvk {
     bool needsDeferredGfx = m_execBarriers.hasDeferredBarriers()
       && (m_execBarriers.hasDeferredMemoryStages(gfxMemDst)
        || (m_execBarriers.hasDeferredImageStages(gfxImgDst)
-        && this->hasDeferredImageBarrierForPipeline(m_state.gp.pipeline->getLayout(), gfxImgDst)));
+        && this->hasDeferredImageBarrierForPipeline(layout,
+             VK_SHADER_STAGE_ALL_GRAPHICS, gfxImgDst)));
 
     if (checkHazards || needsDeferredGfx || needsPreRasterWar || needsFragmentWar) {
       // Always evaluate checkGraphicsHazards when checkHazards is true so
@@ -9368,7 +9459,7 @@ namespace dxvk {
         if (warWriteStages)
           this->flushDeferredWarStages(warWriteStages);
 
-        this->flushGraphicsBarriers(gfxMemDst | warWriteStages, gfxImgDst);
+        this->flushGraphicsBarriers(gfxMemDst | warWriteStages, gfxImgDst, layout, true);
       }
 
       // The render pass flag gets reset when the render pass ends, so set it late
@@ -9400,7 +9491,7 @@ namespace dxvk {
     // Start the render pass. This must happen before any render state
     // is set up so that we can safely use secondary command buffers.
     if (!m_flags.test(DxvkContextFlag::GpRenderPassActive)) {
-      this->beginRenderPass();
+      this->beginRenderPass(true);
 
       if (unlikely(m_flags.test(DxvkContextFlag::GpDirtyPipeline))) {
         if (unlikely(!this->updateGraphicsPipeline()))
@@ -10837,7 +10928,11 @@ namespace dxvk {
           DxvkCmdBuffer             cmdBuffer,
           size_t                    count,
     const DxvkResourceAccess*       batch,
-          bool                      flushClears) {
+          bool                      flushClears,
+          uint32_t*                 transitionMask) {
+    if (transitionMask)
+      *transitionMask = 0u;
+
     if (cmdBuffer == DxvkCmdBuffer::InitBuffer)
       cmdBuffer = DxvkCmdBuffer::InitBarriers;
     else if (cmdBuffer == DxvkCmdBuffer::SdmaBuffer)
@@ -10871,6 +10966,7 @@ namespace dxvk {
     bool promoteTransitions = m_imageLayoutTransitions.empty();
     bool isSdma = cmdBuffer == DxvkCmdBuffer::SdmaBarriers;
     bool hasBuffers = false;
+    bool hasSparseImages = false;
 
     // Flush any barriers affecting the resources
     VkPipelineStageFlags2 srcStages = 0u;
@@ -10923,11 +11019,15 @@ namespace dxvk {
 
         m_cmd->track(e.buffer, access);
       } else if (e.image) {
+        bool isSparse = (e.image->info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) != 0u;
+        hasSparseImages |= isSparse;
         batchImages.push_back(e.image->handle());
 
         if (!needsFlush) {
           needsFlush = m_execBarriers.hasDeferredMemoryStages(e.stages)
-                    || m_execBarriers.hasDeferredImageBarrier(e.image->handle(), e.stages);
+                    || (isSparse
+                      ? m_execBarriers.hasDeferredImageStages(e.stages)
+                      : m_execBarriers.hasDeferredImageBarrier(e.image->handle(), e.stages));
 
           if (!needsFlush) {
             if (!e.imageExtent.width) {
@@ -10967,6 +11067,9 @@ namespace dxvk {
           *e.image, e.imageSubresources,
           e.image->info().stages, e.image->info().access,
           e.imageLayout, e.stages, e.access, e.discard);
+
+        if (hasTransition && transitionMask && i < 32u)
+          *transitionMask |= (1u << i);
 
         if (hasTransition && !canPromote)
           promoteTransitions = false;
@@ -11019,35 +11122,35 @@ namespace dxvk {
 
     if (cmdBuffer == DxvkCmdBuffer::ExecBuffer && needsFlush) {
       VkPipelineStageFlags2 flushStageMask = batchStages | dstStages;
+      const VkImage* imageFilter = (hasBuffers || hasSparseImages) ? nullptr : batchImages.data();
+      size_t imageFilterCount = (hasBuffers || hasSparseImages) ? 0u : batchImages.size();
 
       if (!hasBuffers && flushStageMask && !(flushStageMask & ~AttachmentStages)) {
         if (!m_execBarriers.flushTrackedStages(m_cmd,
               AttachmentStages, AttachmentStages,
-              batchImages.data(), batchImages.size()))
+              imageFilter, imageFilterCount))
           flushBarriers();
       } else if (!hasBuffers && flushStageMask && !(flushStageMask & ~(AttachmentStages | GraphicsShaderStages))) {
         VkPipelineStageFlags2 shaderStages = flushStageMask & GraphicsShaderStages;
 
         if (!m_execBarriers.flushTrackedStages(m_cmd,
               AttachmentStages, AttachmentStages,
-              batchImages.data(), batchImages.size())
+              imageFilter, imageFilterCount)
          || !m_execBarriers.flushTrackedStages(m_cmd,
               shaderStages, shaderStages,
-              batchImages.data(), batchImages.size()))
+              imageFilter, imageFilterCount))
           flushBarriers();
       } else if (flushStageMask == VK_PIPELINE_STAGE_2_TRANSFER_BIT) {
         if (!m_execBarriers.flushTrackedStages(m_cmd,
               VK_PIPELINE_STAGE_2_TRANSFER_BIT,
               VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-              hasBuffers ? nullptr : batchImages.data(),
-              hasBuffers ? 0u : batchImages.size()))
+              imageFilter, imageFilterCount))
           flushBarriers();
       } else if (flushStageMask == VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT) {
         if (!m_execBarriers.flushTrackedStages(m_cmd,
               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-              hasBuffers ? nullptr : batchImages.data(),
-              hasBuffers ? 0u : batchImages.size()))
+              imageFilter, imageFilterCount))
           flushBarriers();
       } else {
         if (flushStageMask & (VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT))
@@ -11624,8 +11727,22 @@ namespace dxvk {
 
   void DxvkContext::flushGraphicsBarriers(
           VkPipelineStageFlags2     memDstStages,
-          VkPipelineStageFlags2     imgDstStages) {
-    m_execBarriers.flushStages(m_cmd, memDstStages, imgDstStages);
+          VkPipelineStageFlags2     imgDstStages,
+    const DxvkPipelineBindings*     layout,
+          bool                      filterImages) {
+    if (filterImages && imgDstStages && m_execBarriers.hasImageBarriers()) {
+      small_vector<DxvkImageStageFilter, 32u> filters;
+
+      if (collectBoundImageStageFilters(layout, VK_SHADER_STAGE_ALL_GRAPHICS, imgDstStages, filters))
+        m_execBarriers.flushStages(m_cmd, memDstStages, filters.data(), filters.size());
+      else
+        m_execBarriers.flushStages(m_cmd, memDstStages, imgDstStages);
+    } else if (filterImages) {
+      m_execBarriers.flushStages(m_cmd, memDstStages, nullptr, 0u);
+    } else {
+      m_execBarriers.flushStages(m_cmd, memDstStages, imgDstStages);
+    }
+
     m_barrierTracker.clear();
 
     m_flags.clr(DxvkContextFlag::ForceWriteAfterWriteSync);
@@ -11633,8 +11750,21 @@ namespace dxvk {
 
 
   void DxvkContext::flushComputeBarriers(
-          VkPipelineStageFlags2     dstStages) {
-    m_execBarriers.flushStages(m_cmd, dstStages, dstStages);
+          VkPipelineStageFlags2     dstStages,
+    const DxvkPipelineBindings*     layout) {
+    VkPipelineStageFlags2 imgDstStages = dstStages & VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+
+    if (imgDstStages && m_execBarriers.hasImageBarriers()) {
+      small_vector<DxvkImageStageFilter, 32u> filters;
+
+      if (collectBoundImageStageFilters(layout, VK_SHADER_STAGE_COMPUTE_BIT, imgDstStages, filters))
+        m_execBarriers.flushStages(m_cmd, dstStages, filters.data(), filters.size());
+      else
+        m_execBarriers.flushStages(m_cmd, dstStages, imgDstStages);
+    } else {
+      m_execBarriers.flushStages(m_cmd, dstStages, nullptr, 0u);
+    }
+
     m_barrierTracker.clear();
 
     m_flags.clr(DxvkContextFlag::ForceWriteAfterWriteSync);
@@ -11697,6 +11827,7 @@ namespace dxvk {
 
   bool DxvkContext::hasDeferredImageBarrierForPipeline(
     const DxvkPipelineBindings*     layout,
+          VkShaderStageFlags        shaderStageMask,
           VkPipelineStageFlags2     imgDstStages) const {
     if (!layout)
       return true;
@@ -11733,14 +11864,15 @@ namespace dxvk {
       const auto& binding = rwRange.bindings[j];
 
       if (isImageDescriptor(binding.getDescriptorType())) {
-        VkPipelineStageFlags2 stages = util::pipelineStages(binding.getStageMask()) & imgDstStages;
+        VkPipelineStageFlags2 stages =
+          util::pipelineStages(binding.getStageMask() & shaderStageMask) & imgDstStages;
 
         if (stages && checkBoundImage(binding, stages))
           return true;
       }
     }
 
-    VkShaderStageFlags stageMask = layout->getNonemptyStageMask() & VK_SHADER_STAGE_ALL_GRAPHICS;
+    VkShaderStageFlags stageMask = layout->getNonemptyStageMask() & shaderStageMask;
 
     for (auto stageIndex : bit::BitMask(uint32_t(stageMask))) {
       VkShaderStageFlagBits stage = VkShaderStageFlagBits(1u << stageIndex);
@@ -11760,6 +11892,90 @@ namespace dxvk {
     }
 
     return false;
+  }
+
+
+  bool DxvkContext::collectBoundImageStageFilters(
+    const DxvkPipelineBindings*     layout,
+          VkShaderStageFlags        shaderStageMask,
+          VkPipelineStageFlags2     imgDstStages,
+          small_vector<DxvkImageStageFilter, 32u>& filters) const {
+    if (!layout)
+      return false;
+
+    if (!imgDstStages)
+      return true;
+
+    auto isImageDescriptor = [] (VkDescriptorType type) {
+      return type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+          || type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+          || type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+          || type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    };
+
+    auto addBoundImage = [this, &filters] (const DxvkShaderDescriptor& binding, VkPipelineStageFlags2 stages) {
+      const auto& res = m_resources[binding.getResourceIndex()];
+
+      if (!res.imageView)
+        return true;
+
+      if (unlikely(binding.getDescriptorType() == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
+       && res.imageView->isMultisampled() && !binding.isMultisampled()
+       && m_device->config().enableImplicitResolves))
+        return false;
+
+      const DxvkImage* image = res.imageView->image();
+
+      if (unlikely(image->info().flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
+        return false;
+
+      VkImage handle = image->handle();
+
+      for (auto& existing : filters) {
+        if (existing.image == handle) {
+          existing.dstStages |= stages;
+          return true;
+        }
+      }
+
+      filters.push_back(DxvkImageStageFilter { handle, stages });
+      return true;
+    };
+
+    auto rwRange = layout->getReadWriteResources();
+
+    for (uint32_t j = 0u; j < rwRange.bindingCount; j++) {
+      const auto& binding = rwRange.bindings[j];
+
+      if (isImageDescriptor(binding.getDescriptorType())) {
+        VkPipelineStageFlags2 stages =
+          util::pipelineStages(binding.getStageMask() & shaderStageMask) & imgDstStages;
+
+        if (stages && !addBoundImage(binding, stages))
+          return false;
+      }
+    }
+
+    VkShaderStageFlags stageMask = layout->getNonemptyStageMask() & shaderStageMask;
+
+    for (auto stageIndex : bit::BitMask(uint32_t(stageMask))) {
+      VkShaderStageFlagBits stage = VkShaderStageFlagBits(1u << stageIndex);
+      VkPipelineStageFlags2 stages = util::pipelineStages(stage) & imgDstStages;
+
+      if (!stages)
+        continue;
+
+      auto roRange = layout->getReadOnlyResourcesForStage(stage);
+
+      for (uint32_t j = 0u; j < roRange.bindingCount; j++) {
+        const auto& binding = roRange.bindings[j];
+
+        if (isImageDescriptor(binding.getDescriptorType()) && !addBoundImage(binding, stages))
+          return false;
+      }
+    }
+
+    return true;
   }
 
 
