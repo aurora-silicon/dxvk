@@ -658,6 +658,67 @@ namespace dxvk {
   }
 
 
+  static VkPipelineStageFlags2 lookupImageStageFilter(
+          VkImage                       image,
+    const DxvkImageStageFilter*         imageFilters,
+          size_t                        imageFilterCount) {
+    VkPipelineStageFlags2 stages = 0u;
+
+    for (size_t i = 0u; i < imageFilterCount; i++) {
+      if (imageFilters[i].image == image)
+        stages |= imageFilters[i].dstStages;
+    }
+
+    return stages;
+  }
+
+
+  static void extractFilteredImageSlicesInPlace(
+          std::vector<VkImageMemoryBarrier2>& source,
+    const DxvkImageStageFilter*         imageFilters,
+          size_t                        imageFilterCount,
+          VkMemoryBarrier2&             emitMemory,
+          small_vector<VkImageMemoryBarrier2, 8u>& emitImages) {
+    if (source.empty() || !imageFilterCount)
+      return;
+
+    size_t dstIndex = 0u;
+
+    for (size_t srcIndex = 0u; srcIndex < source.size(); srcIndex++) {
+      auto& entry = source[srcIndex];
+
+      VkPipelineStageFlags2 filterStages =
+        lookupImageStageFilter(entry.image, imageFilters, imageFilterCount);
+
+      if (filterStages && (entry.dstStageMask & filterStages)) {
+        VkPipelineStageFlags2 sliceDst = entry.dstStageMask & filterStages;
+        VkAccessFlags2 sliceAccess = vk::filterAccessForStages(sliceDst, entry.dstAccessMask);
+
+        if (entry.srcAccessMask || sliceAccess || (sliceDst & vk::StagePreRasterWriteMask)) {
+          VkImageMemoryBarrier2 emitImg = entry;
+          emitImg.dstStageMask = sliceDst;
+          emitImg.dstAccessMask = sliceAccess;
+          addMergedImageBarrier(emitImages, emitImg);
+        } else {
+          emitMemory.srcStageMask |= entry.srcStageMask;
+          emitMemory.dstStageMask |= sliceDst;
+        }
+
+        entry.dstStageMask &= ~sliceDst;
+        entry.dstAccessMask = vk::filterAccessForStages(entry.dstStageMask, entry.dstAccessMask);
+      }
+
+      if (entry.dstStageMask) {
+        if (dstIndex < srcIndex)
+          source[dstIndex] = entry;
+        dstIndex += 1u;
+      }
+    }
+
+    source.resize(dstIndex);
+  }
+
+
   void DxvkBarrierBatch::flushStages(
     const Rc<DxvkCommandList>&        list,
           VkPipelineStageFlags2       memDstStageFilter,
@@ -705,6 +766,95 @@ namespace dxvk {
     for (const auto& entry : m_imageBarriers) {
       VkPipelineStageFlags2 sliceDst = entry.dstStageMask & imgDstStageFilter;
       VkPipelineStageFlags2 remDst = entry.dstStageMask & ~imgDstStageFilter;
+
+      if (sliceDst) {
+        VkAccessFlags2 sliceAccess = vk::filterAccessForStages(sliceDst, entry.dstAccessMask);
+
+        if (entry.srcAccessMask || sliceAccess || (sliceDst & vk::StagePreRasterWriteMask)) {
+          VkImageMemoryBarrier2 emitImg = entry;
+          emitImg.dstStageMask = sliceDst;
+          emitImg.dstAccessMask = sliceAccess;
+          addMergedImageBarrier(emitImages, emitImg);
+        } else {
+          emitMemory.srcStageMask |= entry.srcStageMask;
+          emitMemory.dstStageMask |= sliceDst;
+        }
+      }
+
+      if (remDst) {
+        VkImageMemoryBarrier2 remImg = entry;
+        remImg.dstStageMask = remDst;
+        remImg.dstAccessMask = vk::filterAccessForStages(remDst, entry.dstAccessMask);
+        addDeferredImageBarrier(remImg);
+      }
+    }
+
+    m_imageBarriers.clear();
+
+    VkDependencyInfo depInfo = { VK_STRUCTURE_TYPE_DEPENDENCY_INFO };
+
+    if (emitMemory.srcStageMask | emitMemory.dstStageMask) {
+      depInfo.memoryBarrierCount = 1;
+      depInfo.pMemoryBarriers = &emitMemory;
+    }
+
+    if (!emitImages.empty()) {
+      depInfo.imageMemoryBarrierCount = emitImages.size();
+      depInfo.pImageMemoryBarriers = emitImages.data();
+    }
+
+    if (!(depInfo.memoryBarrierCount | depInfo.imageMemoryBarrierCount))
+      return;
+
+    list->cmdPipelineBarrier(m_cmdBuffer, &depInfo);
+  }
+
+
+  void DxvkBarrierBatch::flushStages(
+    const Rc<DxvkCommandList>&        list,
+          VkPipelineStageFlags2       memDstStageFilter,
+    const DxvkImageStageFilter*       imageFilters,
+          size_t                      imageFilterCount) {
+    if (unlikely(hasUnsplittableBarriers(memDstStageFilter, imageFilters, imageFilterCount))) {
+      flush(list);
+      return;
+    }
+
+    VkMemoryBarrier2 emitMemory = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_2 };
+    small_vector<VkImageMemoryBarrier2, 8u> emitImages;
+
+    extractMemorySliceInPlace(m_deferredMemoryBarrier, memDstStageFilter, emitMemory);
+    extractFilteredImageSlicesInPlace(m_deferredImageBarriers, imageFilters, imageFilterCount, emitMemory, emitImages);
+
+    if (m_memoryBarrier.srcStageMask | m_memoryBarrier.dstStageMask) {
+      VkPipelineStageFlags2 sliceDst = m_memoryBarrier.dstStageMask & memDstStageFilter;
+      VkPipelineStageFlags2 remDst = m_memoryBarrier.dstStageMask & ~memDstStageFilter;
+
+      if (sliceDst) {
+        emitMemory.srcStageMask |= m_memoryBarrier.srcStageMask;
+        emitMemory.srcAccessMask |= m_memoryBarrier.srcAccessMask;
+        emitMemory.dstStageMask |= sliceDst;
+        emitMemory.dstAccessMask |= vk::filterAccessForStages(sliceDst, m_memoryBarrier.dstAccessMask);
+      }
+
+      if (remDst) {
+        m_deferredMemoryBarrier.srcStageMask |= m_memoryBarrier.srcStageMask;
+        m_deferredMemoryBarrier.srcAccessMask |= m_memoryBarrier.srcAccessMask;
+        m_deferredMemoryBarrier.dstStageMask |= remDst;
+        m_deferredMemoryBarrier.dstAccessMask |= vk::filterAccessForStages(remDst, m_memoryBarrier.dstAccessMask);
+      }
+
+      m_memoryBarrier.srcStageMask = 0u;
+      m_memoryBarrier.srcAccessMask = 0u;
+      m_memoryBarrier.dstStageMask = 0u;
+      m_memoryBarrier.dstAccessMask = 0u;
+    }
+
+    for (const auto& entry : m_imageBarriers) {
+      VkPipelineStageFlags2 filterStages =
+        lookupImageStageFilter(entry.image, imageFilters, imageFilterCount);
+      VkPipelineStageFlags2 sliceDst = entry.dstStageMask & filterStages;
+      VkPipelineStageFlags2 remDst = entry.dstStageMask & ~filterStages;
 
       if (sliceDst) {
         VkAccessFlags2 sliceAccess = vk::filterAccessForStages(sliceDst, entry.dstAccessMask);
@@ -855,6 +1005,43 @@ namespace dxvk {
       return b.oldLayout != b.newLayout
           || b.srcQueueFamilyIndex != b.dstQueueFamilyIndex
           || (b.dstStageMask & imgUnsplittable) != 0u;
+    };
+
+    for (const auto& b : m_imageBarriers) {
+      if (isUnsplittable(b))
+        return true;
+    }
+
+    for (const auto& b : m_deferredImageBarriers) {
+      if (isUnsplittable(b))
+        return true;
+    }
+
+    return false;
+  }
+
+
+  bool DxvkBarrierBatch::hasUnsplittableBarriers(
+          VkPipelineStageFlags2       memDstStageFilter,
+    const DxvkImageStageFilter*       imageFilters,
+          size_t                      imageFilterCount) const {
+    VkPipelineStageFlags2 memUnsplittable = expandStageMatchMask(memDstStageFilter) & ~memDstStageFilter;
+
+    if ((m_memoryBarrier.dstStageMask | m_deferredMemoryBarrier.dstStageMask) & memUnsplittable)
+      return true;
+
+    auto isUnsplittable = [imageFilters, imageFilterCount] (const VkImageMemoryBarrier2& b) {
+      if (b.oldLayout != b.newLayout || b.srcQueueFamilyIndex != b.dstQueueFamilyIndex)
+        return true;
+
+      VkPipelineStageFlags2 filterStages =
+        lookupImageStageFilter(b.image, imageFilters, imageFilterCount);
+
+      if (!filterStages)
+        return false;
+
+      VkPipelineStageFlags2 imgUnsplittable = expandStageMatchMask(filterStages) & ~filterStages;
+      return (b.dstStageMask & imgUnsplittable) != 0u;
     };
 
     for (const auto& b : m_imageBarriers) {

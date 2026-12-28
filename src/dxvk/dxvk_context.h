@@ -1448,6 +1448,8 @@ namespace dxvk {
     DxvkBarrierControlFlags m_barrierControl;
 
     small_vector<DxvkResourceAccess, MaxNumRenderTargets + 1u> m_rtAccess;
+    small_vector<int8_t, MaxNumRenderTargets + 1u>             m_rtAccessSlot;
+    uint32_t                                                   m_rtTransitionMask = 0u;
 
     DxvkGpuQueryManager     m_queryManager;
 
@@ -1785,14 +1787,17 @@ namespace dxvk {
 
     void adjustRenderArea(const VkRect2D& rect, bool layered);
 
-    void beginRenderPass();
+    void beginRenderPass(bool forDraw);
     void endRenderPass(bool suspend);
 
     void endCurrentPass(bool suspend);
     
     void acquireRenderTargets(
       const DxvkFramebufferInfo&  framebufferInfo,
-            DxvkRenderPassOps&    ops);
+            DxvkRenderPassOps&    ops,
+            bool                  forDraw);
+
+    void narrowRenderTargetReleaseAccess();
 
     void releaseRenderTargets();
 
@@ -1800,7 +1805,8 @@ namespace dxvk {
 
     void renderPassBindFramebuffer(
       const DxvkFramebufferInfo&  framebufferInfo,
-            DxvkRenderPassOps&    ops);
+            DxvkRenderPassOps&    ops,
+            bool                  forDraw);
     
     void renderPassUnbindFramebuffer();
     
@@ -2091,7 +2097,8 @@ namespace dxvk {
             DxvkCmdBuffer             cmdBuffer,
             size_t                    count,
       const DxvkResourceAccess*       batch,
-            bool                      flushClears = true);
+            bool                      flushClears = true,
+            uint32_t*                 transitionMask = nullptr);
 
     void releaseResources(
             DxvkCmdBuffer             cmdBuffer,
@@ -2239,10 +2246,13 @@ namespace dxvk {
 
     void flushGraphicsBarriers(
             VkPipelineStageFlags2     memDstStages,
-            VkPipelineStageFlags2     imgDstStages);
+            VkPipelineStageFlags2     imgDstStages,
+      const DxvkPipelineBindings*     layout,
+            bool                      filterImages);
 
     void flushComputeBarriers(
-            VkPipelineStageFlags2     dstStages);
+            VkPipelineStageFlags2     dstStages,
+      const DxvkPipelineBindings*     layout);
 
     void flushDeferredWarStages(
             VkPipelineStageFlags2     writeStages);
@@ -2251,7 +2261,14 @@ namespace dxvk {
 
     bool hasDeferredImageBarrierForPipeline(
       const DxvkPipelineBindings*     layout,
+            VkShaderStageFlags        shaderStageMask,
             VkPipelineStageFlags2     imgDstStages) const;
+
+    bool collectBoundImageStageFilters(
+      const DxvkPipelineBindings*     layout,
+            VkShaderStageFlags        shaderStageMask,
+            VkPipelineStageFlags2     imgDstStages,
+            small_vector<DxvkImageStageFilter, 32u>& filters) const;
 
     bool resourceHasAccess(
             DxvkBuffer&               buffer,
