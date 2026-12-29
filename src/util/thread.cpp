@@ -25,23 +25,26 @@ namespace dxvk {
       if (!handle)
         return;
 
+      const DWORD savedError = ::GetLastError();
+
       static const PFN_DxvkSetThreadInformation pfnSetThreadInformation = []() -> PFN_DxvkSetThreadInformation {
         HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
         if (!kernel32)
           return nullptr;
         return reinterpret_cast<PFN_DxvkSetThreadInformation>(
-          reinterpret_cast<void*>(::GetProcAddress(kernel32, "SetThreadInformation")));
+          reinterpret_cast<void (*)()>(::GetProcAddress(kernel32, "SetThreadInformation")));
       }();
 
-      if (!pfnSetThreadInformation)
-        return;
+      if (pfnSetThreadInformation) {
+        DxvkThreadPowerThrottlingState state = {
+          DxvkThreadPowerThrottlingVersion,
+          controlMask,
+          stateMask,
+        };
+        pfnSetThreadInformation(handle, DxvkThreadPowerThrottling, &state, sizeof(state));
+      }
 
-      DxvkThreadPowerThrottlingState state = {
-        DxvkThreadPowerThrottlingVersion,
-        controlMask,
-        stateMask,
-      };
-      pfnSetThreadInformation(handle, DxvkThreadPowerThrottling, &state, sizeof(state));
+      ::SetLastError(savedError);
     }
 
   }
@@ -148,6 +151,7 @@ namespace dxvk::this_thread {
 #else
 
 #ifdef __linux__
+#include <cerrno>
 #include <cstdint>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -197,7 +201,9 @@ namespace dxvk::this_thread {
     attr.sched_flags    = SchedFlagKeepPolicy | SchedFlagKeepParams | SchedFlagUtilClampMin;
     attr.sched_util_min = SchedCapacityScale;
 
+    const int savedErrno = errno;
     ::syscall(SYS_sched_setattr, 0, &attr, 0);
+    errno = savedErrno;
 #endif
   }
 
