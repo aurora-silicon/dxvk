@@ -2130,6 +2130,13 @@ namespace dxvk {
     while (MinAllocationsPerHeap * size > type.heap->properties.size)
       size /= 2u;
 
+    // On integrated graphics, unused parts of a chunk are system memory that
+    // nothing else can use. Allocate smaller chunks if there isn't much of it.
+    if (m_device->properties().core.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) {
+      while (MinChunksPerSharedHeap * size > type.heap->properties.size)
+        size /= 2u;
+    }
+
     // Always use at least the minimum chunk size
     return std::max(size, DxvkMemoryPool::MinChunkSize);
   }

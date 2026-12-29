@@ -1259,6 +1259,10 @@ namespace dxvk {
     // Minimum number of allocations we want to be able to fit into a heap
     constexpr static uint32_t MinAllocationsPerHeap = 7u;
 
+    /// Minimum number of max-size chunks to fit into memory heaps
+    /// of integrated graphics
+    constexpr static uint64_t MinChunksPerSharedHeap = 30u;
+
     // Minimal set of buffer usage flags to consider for global buffers
     constexpr static VkBufferUsageFlags MinGlobalBufferUsage =
       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
