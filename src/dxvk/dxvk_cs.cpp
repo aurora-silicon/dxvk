@@ -223,6 +223,7 @@ namespace dxvk {
   
   void DxvkCsThread::threadFunc() {
     env::setThreadName("dxvk-cs");
+    this_thread::set_latency_critical();
 
     // Local chunk queues, we use two queues and swap between
     // them in order to potentially reduce lock contention.

@@ -152,6 +152,7 @@ namespace dxvk {
 
   void DxvkSubmissionQueue::submitCmdLists() {
     env::setThreadName("dxvk-submit");
+    this_thread::set_latency_critical();
 
     while (!m_stopped.load()) {
       DxvkSubmitEntry entry;
@@ -253,6 +254,7 @@ namespace dxvk {
   
   void DxvkSubmissionQueue::finishCmdLists() {
     env::setThreadName("dxvk-queue");
+    this_thread::set_latency_critical();
 
     auto vk = m_device->vkd();
 

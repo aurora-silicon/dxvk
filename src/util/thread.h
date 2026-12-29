@@ -129,6 +129,8 @@ namespace dxvk {
       return thread::id(GetCurrentThreadId());
     }
 
+    void set_latency_critical();
+
     bool isInModuleDetachment();
   }
 
@@ -387,6 +389,8 @@ namespace dxvk {
     }
 
     uint32_t get_id();
+
+    void set_latency_critical();
 
     inline bool isInModuleDetachment() {
       return false;
