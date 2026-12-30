@@ -484,7 +484,7 @@ namespace dxvk {
      * \returns \c true if deferred memory barriers target \c stages
      */
     bool hasDeferredMemoryStages(VkPipelineStageFlags2 stages) const {
-      return (m_deferredMemoryBarrier.dstStageMask & expandStageMatchMask(stages)) != 0u;
+      return (m_deferredMemoryBarrier.dstStageMask & queryStageMatchMask(stages)) != 0u;
     }
 
     /**
@@ -493,7 +493,7 @@ namespace dxvk {
      * \returns \c true if any deferred image barrier targets \c stages
      */
     bool hasDeferredImageStages(VkPipelineStageFlags2 stages) const {
-      VkPipelineStageFlags2 matchMask = expandStageMatchMask(stages);
+      VkPipelineStageFlags2 matchMask = queryStageMatchMask(stages);
 
       for (const auto& b : m_deferredImageBarriers) {
         if (b.dstStageMask & matchMask)
@@ -501,6 +501,29 @@ namespace dxvk {
       }
 
       return false;
+    }
+
+    static bool imageSubresourceRangesOverlap(
+      const VkImageSubresourceRange&  a,
+      const VkImageSubresourceRange&  b) {
+      if (!(a.aspectMask & b.aspectMask)
+       || !a.levelCount || !b.levelCount || !a.layerCount || !b.layerCount)
+        return false;
+
+      bool mipOverlap = (a.levelCount == VK_REMAINING_MIP_LEVELS || b.levelCount == VK_REMAINING_MIP_LEVELS)
+        ? (a.levelCount == VK_REMAINING_MIP_LEVELS
+            ? (b.levelCount == VK_REMAINING_MIP_LEVELS || a.baseMipLevel < b.baseMipLevel + b.levelCount)
+            : b.baseMipLevel < a.baseMipLevel + a.levelCount)
+        : (a.baseMipLevel < b.baseMipLevel + b.levelCount && a.baseMipLevel + a.levelCount > b.baseMipLevel);
+
+      if (!mipOverlap)
+        return false;
+
+      return (a.layerCount == VK_REMAINING_ARRAY_LAYERS || b.layerCount == VK_REMAINING_ARRAY_LAYERS)
+        ? (a.layerCount == VK_REMAINING_ARRAY_LAYERS
+            ? (b.layerCount == VK_REMAINING_ARRAY_LAYERS || a.baseArrayLayer < b.baseArrayLayer + b.layerCount)
+            : b.baseArrayLayer < a.baseArrayLayer + a.layerCount)
+        : (a.baseArrayLayer < b.baseArrayLayer + b.layerCount && a.baseArrayLayer + a.layerCount > b.baseArrayLayer);
     }
 
     /**
@@ -512,10 +535,52 @@ namespace dxvk {
     bool hasDeferredImageBarrier(
             VkImage                     image,
             VkPipelineStageFlags2       stages) const {
-      VkPipelineStageFlags2 matchMask = expandStageMatchMask(stages);
+      VkPipelineStageFlags2 matchMask = queryStageMatchMask(stages);
 
       for (const auto& b : m_deferredImageBarriers) {
         if (b.image == image && (b.dstStageMask & matchMask))
+          return true;
+      }
+
+      return false;
+    }
+
+    bool hasDeferredImageBarrier(
+            VkImage                     image,
+      const VkImageSubresourceRange&    subresources,
+            VkPipelineStageFlags2       stages) const {
+      VkPipelineStageFlags2 matchMask = queryStageMatchMask(stages);
+
+      for (const auto& b : m_deferredImageBarriers) {
+        if (b.image == image && (b.dstStageMask & matchMask)
+         && imageSubresourceRangesOverlap(b.subresourceRange, subresources))
+          return true;
+      }
+
+      return false;
+    }
+
+    bool hasPendingBarrierForImage(
+            VkImage                     image,
+      const VkImageSubresourceRange&    subresources,
+            VkPipelineStageFlags2       stages) const {
+      VkPipelineStageFlags2 matchMask = queryStageMatchMask(stages);
+
+      if ((m_memoryBarrier.dstStageMask & matchMask)
+       || (m_deferredMemoryBarrier.dstStageMask & matchMask))
+        return true;
+
+      for (const auto& b : m_imageBarriers) {
+        if (b.image == image
+         && (b.oldLayout != b.newLayout || (b.dstStageMask & matchMask))
+         && imageSubresourceRangesOverlap(b.subresourceRange, subresources))
+          return true;
+      }
+
+      for (const auto& b : m_deferredImageBarriers) {
+        if (b.image == image
+         && (b.oldLayout != b.newLayout || (b.dstStageMask & matchMask))
+         && imageSubresourceRangesOverlap(b.subresourceRange, subresources))
           return true;
       }
 
@@ -638,6 +703,15 @@ namespace dxvk {
     std::vector<VkImageMemoryBarrier2> m_imageBarriers = { };
     std::vector<VkImageMemoryBarrier2> m_deferredImageBarriers = { };
 
+    static constexpr VkPipelineStageFlags2 GraphicsStages
+      = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
+      | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT
+      | vk::StagePreRasterWriteMask
+      | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
+      | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
+      | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
+      | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
     static VkPipelineStageFlags2 expandStageMatchMask(
             VkPipelineStageFlags2       stages) {
       if (!stages)
@@ -645,19 +719,23 @@ namespace dxvk {
 
       VkPipelineStageFlags2 matchMask = stages | VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
-      constexpr VkPipelineStageFlags2 GraphicsStages
-        = VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT
-        | VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT
-        | vk::StagePreRasterWriteMask
-        | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT
-        | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT
-        | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT
-        | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
-
       if (stages & GraphicsStages)
         matchMask |= VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
 
       return matchMask;
+    }
+
+    // Like expandStageMatchMask, but also matches the other way around: a query
+    // for all stages must find barriers that only list specific ones.
+    static VkPipelineStageFlags2 queryStageMatchMask(
+            VkPipelineStageFlags2       stages) {
+      if (stages & VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)
+        return ~VkPipelineStageFlags2(0u);
+
+      if (stages & VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT)
+        stages |= GraphicsStages;
+
+      return expandStageMatchMask(stages);
     }
 
     static bool matchesImageFilter(
