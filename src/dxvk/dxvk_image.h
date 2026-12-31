@@ -56,6 +56,8 @@ namespace dxvk {
     virtual bool isAttached() const = 0;
   };
 
+  struct DxvkImageUsageInfo;
+
   /**
    * \brief Image create info
    * 
@@ -121,6 +123,9 @@ namespace dxvk {
 
     // Shared handle info
     DxvkSharedHandleInfo sharing = { };
+
+    // Usage to enable on demand, see DxvkContext::enableLateUsage
+    const DxvkImageUsageInfo* lateUsage = nullptr;
 
     // Debug name
     const char* debugName = nullptr;
@@ -653,6 +658,34 @@ namespace dxvk {
     }
 
     /**
+     * \brief Checks whether there is usage left to enable on demand
+     *
+     * Must only be called from the context.
+     * \returns \c true if late usage has not been enabled yet
+     */
+    bool hasLateUsage() const {
+      return m_lateUsage.usage != 0u;
+    }
+
+    /**
+     * \brief Queries usage to enable on demand
+     * \returns Late usage info
+     */
+    DxvkImageUsageInfo getLateUsage() const {
+      DxvkImageUsageInfo result = m_lateUsage;
+      result.viewFormatCount = m_lateViewFormats.size();
+      result.viewFormats = m_lateViewFormats.data();
+      return result;
+    }
+
+    /**
+     * \brief Marks late usage as enabled
+     */
+    void clearLateUsage() {
+      m_lateUsage = DxvkImageUsageInfo();
+    }
+
+    /**
      * \brief Memory object
      * \returns Backing memory
      */
@@ -928,6 +961,9 @@ namespace dxvk {
     VkShaderStageFlags          m_shaderStages = 0u;
 
     DxvkImageCreateInfo         m_info        = { };
+
+    DxvkImageUsageInfo          m_lateUsage   = { };
+    small_vector<VkFormat, 4>   m_lateViewFormats;
 
     uint32_t                    m_version     = 0u;
     bool                        m_shared      = false;

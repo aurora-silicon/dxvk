@@ -128,6 +128,16 @@ namespace dxvk {
     m_shaderStages  (util::shaderStages(createInfo.stages)),
     m_info          (createInfo) {
     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+
+    if (createInfo.lateUsage) {
+      m_lateUsage = *createInfo.lateUsage;
+
+      for (uint32_t i = 0; i < m_lateUsage.viewFormatCount; i++)
+        m_lateViewFormats.push_back(m_lateUsage.viewFormats[i]);
+
+      m_info.lateUsage = nullptr;
+    }
+
     m_unifiedLayoutAvailable = device->features().khrUnifiedImageLayouts.unifiedImageLayouts;
 
     // Assign debug name to image
@@ -391,6 +401,8 @@ namespace dxvk {
     m_info.usage |= usageInfo.usage;
     m_info.stages |= usageInfo.stages;
     m_info.access |= usageInfo.access;
+
+    m_shaderStages |= util::shaderStages(usageInfo.stages);
 
     if (usageInfo.colorSpace != VK_COLOR_SPACE_MAX_ENUM_KHR)
       m_info.colorSpace = usageInfo.colorSpace;

@@ -70,11 +70,27 @@ namespace dxvk {
     if (!pDevice->GetOptions()->disableMsaa)
       DecodeSampleCount(m_desc.SampleDesc.Count, &imageInfo.sampleCount);
 
+    // Games tend to create render targets with UAV support without ever using
+    // it. If storage usage is expensive, enable it when a UAV is first bound.
+    m_lateStorageUsage = m_device->GetDXVKDevice()->perfHints().preferLateStorageUsage
+      && (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS)
+      && (m_desc.BindFlags & D3D11_BIND_RENDER_TARGET)
+      && (m_desc.Usage == D3D11_USAGE_DEFAULT)
+      && !(m_desc.CPUAccessFlags)
+      && !(m_desc.MiscFlags & (sharingFlags | D3D11_RESOURCE_MISC_TILED))
+      && !(DxgiUsage & DXGI_USAGE_BACK_BUFFER)
+      && !lookupFormatInfo(formatInfo.Format)->flags.test(DxvkFormatFlag::ColorSpaceSrgb)
+      && !vkImage && !m_11on12.Resource;
+
+    DxvkImageUsageInfo lateUsage = { };
+    DXGI_VK_FORMAT_FAMILY lateFormatFamily = { };
+
     if ((m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && IsR32UavCompatibleFormat(m_desc.Format)) {
-      formatFamily.Add(formatInfo.Format);
-      formatFamily.Add(VK_FORMAT_R32_SFLOAT);
-      formatFamily.Add(VK_FORMAT_R32_UINT);
-      formatFamily.Add(VK_FORMAT_R32_SINT);
+      auto& uavFormatFamily = m_lateStorageUsage ? lateFormatFamily : formatFamily;
+      uavFormatFamily.Add(formatInfo.Format);
+      uavFormatFamily.Add(VK_FORMAT_R32_SFLOAT);
+      uavFormatFamily.Add(VK_FORMAT_R32_UINT);
+      uavFormatFamily.Add(VK_FORMAT_R32_SINT);
     }
 
     // The image must be marked as mutable if it can be reinterpreted
@@ -114,7 +130,7 @@ namespace dxvk {
                        |  VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     }
     
-    if (m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) {
+    if ((m_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) && !m_lateStorageUsage) {
       imageInfo.usage  |= VK_IMAGE_USAGE_STORAGE_BIT;
       imageInfo.stages |= pDevice->GetEnabledShaderStages();
       imageInfo.access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT
@@ -161,6 +177,43 @@ namespace dxvk {
       imageInfo.stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
       imageInfo.access |= VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
       imageInfo.shared = VK_TRUE;
+    }
+
+    if (m_lateStorageUsage) {
+      lateUsage.usage  = VK_IMAGE_USAGE_STORAGE_BIT;
+      lateUsage.stages = pDevice->GetEnabledShaderStages();
+      lateUsage.access = VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                       | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+      lateUsage.layout = VK_IMAGE_LAYOUT_GENERAL;
+
+      if (lateFormatFamily.FormatCount) {
+        lateUsage.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        lateUsage.viewFormatCount = lateFormatFamily.FormatCount;
+        lateUsage.viewFormats     = lateFormatFamily.Formats;
+      }
+
+      // Ensure that enabling storage usage later is going to work
+      DxvkImageCreateInfo fullInfo = imageInfo;
+      fullInfo.flags  |= lateUsage.flags;
+      fullInfo.usage  |= lateUsage.usage;
+      fullInfo.stages |= lateUsage.stages;
+      fullInfo.access |= lateUsage.access;
+
+      m_lateStorageUsage = CheckImageSupport(&fullInfo, VK_IMAGE_TILING_OPTIMAL);
+
+      if (m_lateStorageUsage) {
+        imageInfo.lateUsage = &lateUsage;
+      } else {
+        imageInfo = fullInfo;
+
+        for (uint32_t i = 0; i < lateFormatFamily.FormatCount; i++)
+          formatFamily.Add(lateFormatFamily.Formats[i]);
+
+        if (lateFormatFamily.FormatCount) {
+          imageInfo.viewFormatCount = formatFamily.FormatCount;
+          imageInfo.viewFormats     = formatFamily.Formats;
+        }
+      }
     }
 
     // Some image formats (i.e. the R32G32B32 ones) are
@@ -235,6 +288,11 @@ namespace dxvk {
         "\n  Usage:   ", std::hex, m_desc.BindFlags,
         "\n  Flags:   ", std::hex, m_desc.MiscFlags));
     }
+
+    m_imageFlags = imageInfo.flags;
+
+    for (uint32_t i = 0; i < imageInfo.viewFormatCount; i++)
+      m_viewFormats.push_back(imageInfo.viewFormats[i]);
 
     if (m_11on12.Resource != nullptr)
       vkImage = VkImage(m_11on12.VulkanHandle);
@@ -329,8 +387,6 @@ namespace dxvk {
 
 
   bool D3D11CommonTexture::CheckViewCompatibility(UINT BindFlags, DXGI_FORMAT Format, UINT Plane) const {
-    const DxvkImageCreateInfo& imageInfo = m_image->info();
-
     // Check whether the given bind flags are supported
     if ((m_desc.BindFlags & BindFlags) != BindFlags)
       return false;
@@ -338,6 +394,15 @@ namespace dxvk {
     // Check whether the view format is compatible
     DXGI_VK_FORMAT_MODE formatMode = GetFormatMode();
     DXGI_VK_FORMAT_INFO viewFormat = m_device->LookupFormat(Format,        formatMode);
+
+    // R32 UAV formats are not part of the initial view format
+    // list if storage usage is only going to be enabled later
+    if (m_lateStorageUsage && (BindFlags & D3D11_BIND_UNORDERED_ACCESS) && IsR32UavCompatibleFormat(m_desc.Format)
+     && (viewFormat.Format == VK_FORMAT_R32_SFLOAT
+      || viewFormat.Format == VK_FORMAT_R32_UINT
+      || viewFormat.Format == VK_FORMAT_R32_SINT))
+      return Plane == 0u;
+
     DXGI_VK_FORMAT_INFO baseFormat = m_device->LookupFormat(m_desc.Format, formatMode);
     
     // Check whether the plane index is valid for the given format
@@ -346,7 +411,7 @@ namespace dxvk {
     if (Plane >= planeCount)
       return false;
 
-    if (imageInfo.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
+    if (m_imageFlags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) {
       // Check whether the given combination of image
       // view type and view format is actually supported
       VkFormatFeatureFlags2 features = GetImageFormatFeatures(BindFlags);
@@ -361,14 +426,14 @@ namespace dxvk {
       // If there is a list of compatible formats, the view format must be
       // included in that list. For planar formats, the list is laid out in
       // such a way that the n-th format is supported for the n-th plane. 
-      for (size_t i = Plane; i < imageInfo.viewFormatCount; i += planeCount) {
-        if (imageInfo.viewFormats[i] == viewFormat.Format) {
+      for (size_t i = Plane; i < m_viewFormats.size(); i += planeCount) {
+        if (m_viewFormats[i] == viewFormat.Format) {
           return true;
         }
       }
 
       // Otherwise, all bit-compatible formats can be used.
-      if (imageInfo.viewFormatCount == 0 && planeCount == 1) {
+      if (m_viewFormats.empty() && planeCount == 1) {
         auto baseFormatInfo = lookupFormatInfo(baseFormat.Format);
         auto viewFormatInfo = lookupFormatInfo(viewFormat.Format);
         
