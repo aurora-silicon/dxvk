@@ -661,6 +661,25 @@ namespace dxvk {
     VkCommandBuffer endSecondaryCommandBuffer();
 
     /**
+     * \brief Temporarily redirects ExecBuffer commands to the primary command buffer
+     *
+     * Valid only while recording a secondary command buffer. Commands recorded
+     * before \c resumeSecondaryCommandBuffer execute on the primary buffer prior
+     * to the deferred \c cmdBeginRendering / \c cmdExecuteCommands pair.
+     */
+    VkCommandBuffer suspendSecondaryCommandBuffer() {
+      if (!m_execBuffer)
+        return VK_NULL_HANDLE;
+
+      return std::exchange(m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)], m_execBuffer);
+    }
+
+    void resumeSecondaryCommandBuffer(VkCommandBuffer secondary) {
+      if (secondary)
+        m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)] = secondary;
+    }
+
+    /**
      * \brief Records secondary command buffers into primary
      *
      * \param [in] count Number of command buffers to execute

@@ -2271,6 +2271,11 @@ namespace dxvk {
       const DxvkPipelineBindings*     layout,
             bool                      filterImages);
 
+    bool hoistDeferredGraphicsBarriers(
+            VkPipelineStageFlags2     memDstStages,
+            VkPipelineStageFlags2     imgDstStages,
+      const DxvkPipelineBindings*     layout);
+
     void flushComputeBarriers(
             VkPipelineStageFlags2     dstStages,
       const DxvkPipelineBindings*     layout);

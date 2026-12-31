@@ -9451,6 +9451,12 @@ namespace dxvk {
       // trackGfxStores() runs on writable shader/XFB resources.
       bool hasHazard = checkHazards && this->checkGraphicsHazards<Indexed, Indirect>();
 
+      // Barriers that were deferred before the pass began can go in front of it
+      // as long as it has not begun on the primary command buffer
+      if (needsDeferredGfx && !hasHazard && !needsPreRasterWar && !needsFragmentWar
+       && this->hoistDeferredGraphicsBarriers(gfxMemDst, gfxImgDst, layout))
+        needsDeferredGfx = false;
+
       if (hasHazard || needsDeferredGfx || needsPreRasterWar || needsFragmentWar) {
         this->endCurrentPass(true);
 
@@ -11066,9 +11072,10 @@ namespace dxvk {
           needsFlush = m_execBarriers.hasDeferredMemoryStages(e.stages)
                     || (isSparse
                       ? m_execBarriers.hasDeferredImageStages(e.stages)
-                      : m_execBarriers.hasDeferredImageBarrier(e.image->handle(), e.stages));
+                      : m_execBarriers.hasDeferredImageBarrier(e.image->handle(), e.imageSubresources, e.stages));
 
-          if (!needsFlush) {
+          if (!needsFlush && (isSparse || m_execBarriers.hasPendingBarrierForImage(
+                e.image->handle(), e.imageSubresources, e.stages))) {
             if (!e.imageExtent.width) {
               needsFlush = resourceHasAccess(*e.image, e.imageSubresources,
                 DxvkAccess::Write, DxvkAccessOp::None);
@@ -11785,6 +11792,72 @@ namespace dxvk {
     m_barrierTracker.clear();
 
     m_flags.clr(DxvkContextFlag::ForceWriteAfterWriteSync);
+  }
+
+
+  bool DxvkContext::hoistDeferredGraphicsBarriers(
+          VkPipelineStageFlags2     memDstStages,
+          VkPipelineStageFlags2     imgDstStages,
+    const DxvkPipelineBindings*     layout) {
+    if (!m_flags.all(DxvkContextFlag::GpRenderPassActive,
+                     DxvkContextFlag::GpRenderPassSecondaryCmd))
+      return false;
+
+    // Earlier draws in the pass must not have written anything that this draw
+    // may read. Keep to passes and draws that only write attachments.
+    if (m_flags.any(DxvkContextFlag::GpRenderPassSideEffects,
+                    DxvkContextFlag::GpXfbActive)
+     || (m_renderPassBarrierSrc.access & vk::AccessWriteMask2)
+     || m_state.gp.flags.any(DxvkGraphicsPipelineFlag::HasStorageDescriptors,
+                             DxvkGraphicsPipelineFlag::HasTransformFeedback,
+                             DxvkGraphicsPipelineFlag::HasPreRasterWrites,
+                             DxvkGraphicsPipelineFlag::HasFragmentWrites)
+     || m_state.gp.state.om.feedbackLoop())
+      return false;
+
+    small_vector<DxvkImageStageFilter, 32u> filters;
+
+    if (!collectBoundImageStageFilters(layout, VK_SHADER_STAGE_ALL_GRAPHICS, imgDstStages, filters))
+      return false;
+
+    small_vector<VkImage, 32u> images;
+
+    for (const auto& filter : filters) {
+      // Render targets and other images that have already been transitioned for
+      // this pass are no longer in the layout that a deferred barrier expects
+      for (const auto& rt : m_rtAccess) {
+        if (rt.image && rt.image->handle() == filter.image)
+          return false;
+      }
+
+      for (const auto& image : m_nonDefaultLayoutImages) {
+        if (image->handle() == filter.image)
+          return false;
+      }
+
+      images.push_back(filter.image);
+    }
+
+    // Without images, the filter would match all of them
+    if (images.empty())
+      imgDstStages = 0u;
+
+    if (!m_execBarriers.canFlushDeferredStages(memDstStages, imgDstStages, images.data(), images.size()))
+      return false;
+
+    // Only emit deferred barriers, which are known to predate the pass. Barriers
+    // and tracked accesses of draws in this pass stay pending, since those draws
+    // have not executed at this point of the primary command buffer.
+    VkCommandBuffer secondary = m_cmd->suspendSecondaryCommandBuffer();
+
+    if (unlikely(!secondary))
+      return false;
+
+    m_execBarriers.flushDeferredStages(m_cmd,
+      memDstStages, imgDstStages, images.data(), images.size());
+
+    m_cmd->resumeSecondaryCommandBuffer(secondary);
+    return true;
   }
 
 
