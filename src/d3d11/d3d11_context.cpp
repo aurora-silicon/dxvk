@@ -594,6 +594,9 @@ namespace dxvk {
         cDstFormat  = isZeroClearValue ? uavFormat : rawFormat
       ] (DxvkContext* ctx) {
         // Ensure that we can write to the image with the given format
+        if (!ctx->enableLateUsage(cDstView->image(), cDstFormat))
+          return;
+
         DxvkImageUsageInfo imageUsage = { };
         imageUsage.usage = VK_IMAGE_USAGE_STORAGE_BIT;
         imageUsage.viewFormatCount = 1;
@@ -4049,6 +4052,9 @@ namespace dxvk {
           cStages       = stages,
           cImageView    = pUav->GetImageView()
         ] (DxvkContext* ctx) mutable {
+          if (!ctx->enableLateUsage(cImageView->image()))
+            cImageView = nullptr;
+
           ctx->bindResourceImageView(cStages, cUavSlotId,
             Forwarder::move(cImageView));
           ctx->bindResourceBufferView(cStages, cCtrSlotId, nullptr);

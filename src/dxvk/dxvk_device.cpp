@@ -733,6 +733,11 @@ namespace dxvk {
                                      || m_adapter->matchesDriver(VK_DRIVER_ID_AMD_OPEN_SOURCE)
                                      || m_adapter->matchesDriver(VK_DRIVER_ID_AMD_PROPRIETARY);
 
+    // Most Apple GPUs cannot write compressed images from shaders, so the
+    // driver disables lossless compression for images with storage usage.
+    hints.preferLateStorageUsage = m_adapter->matchesDriver(VK_DRIVER_ID_MESA_HONEYKRISP)
+                                || m_adapter->matchesDriver(vk::DriverIdAuroraBorealis);
+
     return hints;
   }
 

@@ -1021,6 +1021,23 @@ namespace dxvk {
       const DxvkImageUsageInfo&       usageInfo);
 
     /**
+     * \brief Enables late usage of an image
+     *
+     * Images may be created without some of the usage that the app can
+     * make of them if that usage is expensive. This must be called on
+     * the image before using it that way for the first time.
+     * \param [in] image The image
+     * \param [in] viewFormat Additional view format to enable along
+     *    with the late usage. Ignored if there is no such usage.
+     * \returns \c true if all late usage is enabled
+     */
+    bool enableLateUsage(
+      const Rc<DxvkImage>&            image,
+            VkFormat                  viewFormat = VK_FORMAT_UNDEFINED) {
+      return likely(!image->hasLateUsage()) || enableLateUsageSlow(image, viewFormat);
+    }
+
+    /**
      * \brief Updates push data
      * 
      * \param [in] stages Stage to set data for. If multiple
@@ -1976,6 +1993,10 @@ namespace dxvk {
             VkAccessFlags2            dstAccess);
 
     void trackDrawBuffer();
+
+    bool enableLateUsageSlow(
+      const Rc<DxvkImage>&            image,
+            VkFormat                  viewFormat);
 
     Rc<DxvkImageView> ensureImageViewCompatibility(
       const Rc<DxvkImageView>&        view,

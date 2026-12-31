@@ -587,6 +587,12 @@ namespace dxvk {
     D3D11_COMMON_TEXTURE_MAP_MODE m_mapMode;
     DXGI_USAGE                    m_dxgiUsage;
     VkFormat                      m_packedFormat;
+    bool                          m_lateStorageUsage = false;
+
+    // View properties of the image as created. The properties
+    // of the image itself may be changed by the CS thread.
+    VkImageCreateFlags            m_imageFlags = 0u;
+    small_vector<VkFormat, 8>     m_viewFormats;
     
     Rc<DxvkImage>                 m_image;
     small_vector<MappedBuffer, 6> m_buffers;

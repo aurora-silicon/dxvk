@@ -1739,6 +1739,11 @@ namespace dxvk {
   bool DxvkContext::ensureImageCompatibility(
     const Rc<DxvkImage>&            image,
     const DxvkImageUsageInfo&       usageInfo) {
+    // The image cannot be recreated once its address is locked,
+    // so enable everything that may be needed later beforehand
+    if (usageInfo.stableGpuAddress && !enableLateUsage(image))
+      return false;
+
     // Check whether image usage, flags and view formats are supported.
     // If any of these are false, we need to create a new image.
     bool isUsageAndFormatCompatible = (image->info().usage & usageInfo.usage) == usageInfo.usage
@@ -4995,6 +5000,9 @@ namespace dxvk {
           VkOffset3D            offset,
           VkExtent3D            extent,
           VkClearValue          value) {
+    if (!enableLateUsage(imageView->image()))
+      return;
+
     DxvkResourceAccess access(*imageView, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
       imageView->image()->isFullSubresource(vk::pickSubresourceLayers(imageView->imageSubresources(), 0u), extent));
 
@@ -9887,6 +9895,37 @@ namespace dxvk {
   }
 
 
+  bool DxvkContext::enableLateUsageSlow(
+    const Rc<DxvkImage>&            image,
+          VkFormat                  viewFormat) {
+    DxvkImageUsageInfo usageInfo = image->getLateUsage();
+
+    small_vector<VkFormat, 8> viewFormats;
+    bool addViewFormat = viewFormat && !image->isViewCompatible(viewFormat);
+
+    for (uint32_t i = 0; i < usageInfo.viewFormatCount; i++) {
+      viewFormats.push_back(usageInfo.viewFormats[i]);
+      addViewFormat &= usageInfo.viewFormats[i] != viewFormat;
+    }
+
+    if (addViewFormat)
+      viewFormats.push_back(viewFormat);
+
+    usageInfo.viewFormatCount = viewFormats.size();
+    usageInfo.viewFormats = viewFormats.data();
+
+    if (!ensureImageCompatibility(image, usageInfo)) {
+      Logger::err(str::format("DxvkContext: Failed to enable late image usage:",
+        "\n  Image format: ", image->info().format,
+        "\n  Usage:        ", std::hex, usageInfo.usage));
+      return false;
+    }
+
+    image->clearLateUsage();
+    return true;
+  }
+
+
   Rc<DxvkImageView> DxvkContext::ensureImageViewCompatibility(
     const Rc<DxvkImageView>&        view,
           VkImageUsageFlagBits      usage) {
@@ -10165,8 +10204,8 @@ namespace dxvk {
               VkImageMemoryBarrier2 dstBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2 };
               dstBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
               dstBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-              dstBarrier.dstStageMask = info.image->info().stages;
-              dstBarrier.dstAccessMask = info.image->info().access;
+              dstBarrier.dstStageMask = info.image->info().stages | info.usageInfo.stages;
+              dstBarrier.dstAccessMask = info.image->info().access | info.usageInfo.access;
               dstBarrier.oldLayout = info.image->pickLayout(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
               dstBarrier.newLayout = finalLayout;
               dstBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
