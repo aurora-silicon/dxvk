@@ -250,9 +250,6 @@ namespace dxvk {
   VkResult DxvkCommandList::submit(
     const DxvkTimelineSemaphores&       semaphores,
           DxvkTimelineSemaphoreValues&  timelines) {
-    // Wait for pending descriptor copies to finish
-    m_descriptorSync.synchronize();
-
     VkResult status = VK_SUCCESS;
 
     static const std::array<DxvkCmdBuffer, 2> SdmaCmdBuffers =
@@ -405,6 +402,7 @@ namespace dxvk {
   
   
   void DxvkCommandList::init() {
+    m_recordingStatus = VK_SUCCESS;
     // Make sure the main command buffer is initialized since we can
     // reasonably expect that to always get used. Saves some checks
     // during command recording.
@@ -958,8 +956,7 @@ namespace dxvk {
   VkCommandBuffer DxvkCommandList::endSecondaryCommandBuffer() {
     VkCommandBuffer cmd = getCmdBuffer();
 
-    if (m_vkd->vkEndCommandBuffer(cmd))
-      throw DxvkError("DxvkCommandList: Failed to end secondary command buffer");
+    finishRecording(cmd);
 
     m_cmd.cmdBuffers[uint32_t(DxvkCmdBuffer::ExecBuffer)] = m_execBuffer;
     m_execBuffer = VK_NULL_HANDLE;
@@ -971,6 +968,9 @@ namespace dxvk {
   void DxvkCommandList::cmdExecuteCommands(
           uint32_t                count,
           VkCommandBuffer*        commandBuffers) {
+    if (unlikely(m_recordingStatus != VK_SUCCESS))
+      return;
+
     m_cmd.execCommands = true;
     resetBoundDescriptors();
 
@@ -1071,13 +1071,19 @@ namespace dxvk {
 
 
   void DxvkCommandList::endCommandBuffer(VkCommandBuffer cmdBuffer) {
-    auto vk = m_device->vkd();
-
     if (m_device->debugFlags().test(DxvkDebugFlag::Capture))
       m_vki->vkCmdEndDebugUtilsLabelEXT(cmdBuffer);
 
-    if (vk->vkEndCommandBuffer(cmdBuffer))
-      throw DxvkError("DxvkCommandList: Failed to end command buffer");
+    finishRecording(cmdBuffer);
+  }
+
+
+  void DxvkCommandList::finishRecording(VkCommandBuffer cmdBuffer) {
+    // Throwing here exits the CS thread before it can signal its waiters.
+    // Retire the whole list through the submission queue instead.
+    VkResult status = m_vkd->vkEndCommandBuffer(cmdBuffer);
+    if (m_recordingStatus == VK_SUCCESS || status == VK_ERROR_DEVICE_LOST)
+      m_recordingStatus = status;
   }
 
 

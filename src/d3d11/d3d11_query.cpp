@@ -247,7 +247,7 @@ namespace dxvk {
     if (m_state != D3D11_VK_QUERY_ENDED)
       return DXGI_ERROR_INVALID_CALL;
 
-    if (unlikely(m_parent->GetDXVKDevice()->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+    if (unlikely(m_parent->GetDXVKDevice()->getDeviceStatus() != VK_SUCCESS))
       return DXGI_ERROR_DEVICE_REMOVED;
 
     if (m_resetCtr != 0u)
@@ -257,7 +257,7 @@ namespace dxvk {
       DxvkGpuEventStatus status = m_event[0]->test();
 
       if (status == DxvkGpuEventStatus::Invalid) {
-        return m_parent->GetDXVKDevice()->getDeviceStatus() == VK_ERROR_DEVICE_LOST
+        return m_parent->GetDXVKDevice()->getDeviceStatus() != VK_SUCCESS
           ? DXGI_ERROR_DEVICE_REMOVED
           : DXGI_ERROR_INVALID_CALL;
       }
@@ -276,7 +276,7 @@ namespace dxvk {
 
         if (status == DxvkGpuQueryStatus::Invalid
          || status == DxvkGpuQueryStatus::Failed) {
-          return m_parent->GetDXVKDevice()->getDeviceStatus() == VK_ERROR_DEVICE_LOST
+          return m_parent->GetDXVKDevice()->getDeviceStatus() != VK_SUCCESS
             ? DXGI_ERROR_DEVICE_REMOVED
             : DXGI_ERROR_INVALID_CALL;
         }
