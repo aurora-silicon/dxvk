@@ -7,6 +7,49 @@
 
 namespace dxvk {
 
+  namespace {
+
+    struct DxvkThreadPowerThrottlingState {
+      ULONG version;
+      ULONG controlMask;
+      ULONG stateMask;
+    };
+
+    constexpr int   DxvkThreadPowerThrottling             = 3;
+    constexpr ULONG DxvkThreadPowerThrottlingVersion      = 1;
+    constexpr ULONG DxvkThreadPowerThrottlingExecSpeed    = 0x1;
+
+    using PFN_DxvkSetThreadInformation = BOOL (WINAPI *)(HANDLE, int, LPVOID, DWORD);
+
+    void setThreadPowerThrottling(HANDLE handle, ULONG controlMask, ULONG stateMask) {
+      if (!handle)
+        return;
+
+      const DWORD savedError = ::GetLastError();
+
+      static const PFN_DxvkSetThreadInformation pfnSetThreadInformation = []() -> PFN_DxvkSetThreadInformation {
+        HMODULE kernel32 = ::GetModuleHandleW(L"kernel32.dll");
+        if (!kernel32)
+          return nullptr;
+        return reinterpret_cast<PFN_DxvkSetThreadInformation>(
+          reinterpret_cast<void (*)()>(::GetProcAddress(kernel32, "SetThreadInformation")));
+      }();
+
+      if (pfnSetThreadInformation) {
+        DxvkThreadPowerThrottlingState state = {
+          DxvkThreadPowerThrottlingVersion,
+          controlMask,
+          stateMask,
+        };
+        pfnSetThreadInformation(handle, DxvkThreadPowerThrottling, &state, sizeof(state));
+      }
+
+      ::SetLastError(savedError);
+    }
+
+  }
+
+
   thread::thread(ThreadProc&& proc)
   : m_data(new ThreadData(std::move(proc))) {
     m_data->handle = ::CreateThread(nullptr, 0x100000,
@@ -42,14 +85,24 @@ namespace dxvk {
 
   void thread::set_priority(ThreadPriority priority) {
     int32_t value;
+    ULONG controlMask = 0;
+    ULONG stateMask = 0;
     switch (priority) {
       default:
-      case ThreadPriority::Normal: value = THREAD_PRIORITY_NORMAL; break;
-      case ThreadPriority::Lowest: value = THREAD_PRIORITY_LOWEST; break;
+      case ThreadPriority::Normal:
+        value = THREAD_PRIORITY_NORMAL;
+        break;
+      case ThreadPriority::Lowest:
+        value = THREAD_PRIORITY_LOWEST;
+        controlMask = DxvkThreadPowerThrottlingExecSpeed;
+        stateMask = DxvkThreadPowerThrottlingExecSpeed;
+        break;
     }
 
-    if (m_data)
+    if (m_data) {
       ::SetThreadPriority(m_data->handle, int32_t(value));
+      setThreadPowerThrottling(m_data->handle, controlMask, stateMask);
+    }
   }
 
 
@@ -79,6 +132,11 @@ namespace dxvk {
 
 namespace dxvk::this_thread {
 
+  void set_latency_critical() {
+    setThreadPowerThrottling(::GetCurrentThread(), DxvkThreadPowerThrottlingExecSpeed, 0);
+  }
+
+
   bool isInModuleDetachment() {
     using PFN_RtlDllShutdownInProgress = BOOLEAN (NTAPI *)();
 
@@ -91,6 +149,13 @@ namespace dxvk::this_thread {
 }
 
 #else
+
+#ifdef __linux__
+#include <cerrno>
+#include <cstdint>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace dxvk::this_thread {
   
@@ -107,6 +172,39 @@ namespace dxvk::this_thread {
       g_threadId = ++g_threadCtr;
 
     return g_threadId;
+  }
+
+
+  void set_latency_critical() {
+#if defined(__linux__) && defined(SYS_sched_setattr)
+    struct DxvkSchedAttr {
+      uint32_t size;
+      uint32_t sched_policy;
+      uint64_t sched_flags;
+      int32_t  sched_nice;
+      uint32_t sched_priority;
+      uint64_t sched_runtime;
+      uint64_t sched_deadline;
+      uint64_t sched_period;
+      uint32_t sched_util_min;
+      uint32_t sched_util_max;
+    };
+    static_assert(sizeof(DxvkSchedAttr) == 56);
+
+    constexpr uint64_t SchedFlagKeepPolicy   = 0x08u;
+    constexpr uint64_t SchedFlagKeepParams   = 0x10u;
+    constexpr uint64_t SchedFlagUtilClampMin = 0x20u;
+    constexpr uint32_t SchedCapacityScale    = 1024u;
+
+    DxvkSchedAttr attr = { };
+    attr.size           = sizeof(attr);
+    attr.sched_flags    = SchedFlagKeepPolicy | SchedFlagKeepParams | SchedFlagUtilClampMin;
+    attr.sched_util_min = SchedCapacityScale;
+
+    const int savedErrno = errno;
+    ::syscall(SYS_sched_setattr, 0, &attr, 0);
+    errno = savedErrno;
+#endif
   }
 
 }
