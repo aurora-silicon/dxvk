@@ -312,6 +312,13 @@ namespace dxvk {
     DxvkCommandList(DxvkDevice* device);
     ~DxvkCommandList();
 
+    // Descriptor copies must finish even if an earlier list failed and
+    // this one will only be retired, never submitted.
+    VkResult prepareForSubmit() {
+      m_descriptorSync.synchronize();
+      return m_recordingStatus;
+    }
+
     bool canSubmitInline() const {
       if (m_cmdSubmissions.size() != 1 || !m_waitSemaphores.empty()
        || m_wsiSemaphores.acquire || m_wsiSemaphores.present)
@@ -1658,6 +1665,7 @@ namespace dxvk {
     std::vector<Rc<DxvkDescriptorPool>> m_descriptorPools;
 
     Rc<DxvkDescriptorPool>    m_descriptorPool;
+    VkResult                  m_recordingStatus = VK_SUCCESS;
     sync::SyncPoint           m_descriptorSync;
 
     Rc<DxvkResourceDescriptorHeap>  m_descriptorHeap;
@@ -1801,6 +1809,8 @@ namespace dxvk {
     void bindResourceHeap(VkCommandBuffer cmdBuffer);
 
     void bindDescriptorBuffers(VkCommandBuffer cmdBuffer);
+
+    void finishRecording(VkCommandBuffer cmdBuffer);
 
     void endCommandBuffer(VkCommandBuffer cmdBuffer);
 

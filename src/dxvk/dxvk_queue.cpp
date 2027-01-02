@@ -175,12 +175,16 @@ namespace dxvk {
 
   void DxvkSubmissionQueue::processEntry(
           DxvkSubmitEntry entry, std::unique_lock<dxvk::mutex> queueLock) {
-    // Submit command buffer to device. Don't submit anything after
-    // device loss so that drivers get a chance to recover
     const bool fromCaller = queueLock.owns_lock();
+    VkResult recording = entry.submit.cmdList
+      ? entry.submit.cmdList->prepareForSubmit() : VK_SUCCESS;
     VkResult status = m_lastError.load();
+    if (status == VK_SUCCESS || recording == VK_ERROR_DEVICE_LOST)
+      status = recording;
 
-    if (status != VK_ERROR_DEVICE_LOST) {
+    // A failed list cannot signal its semaphores. Retire dependent lists
+    // and presents without enqueuing waits that can never complete.
+    if (status == VK_SUCCESS) {
       if (!queueLock.owns_lock())
         queueLock.lock();
 
@@ -199,20 +203,17 @@ namespace dxvk {
 
       if (m_callback)
         m_callback(false);
+
+      if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST && entry.submit.cmdList) {
+        auto vk = m_device->vkd();
+        if (vk->vkDeviceWaitIdle(vk->device()) != VK_SUCCESS)
+          status = VK_ERROR_DEVICE_LOST;
+      }
     } else if (entry.present.presenter != nullptr) {
       entry.present.presenter->abortPresent(entry.present.frameId);
     }
-
-    if (status != VK_SUCCESS && status != VK_ERROR_DEVICE_LOST && entry.submit.cmdList) {
-      auto vk = m_device->vkd();
-      if (vk->vkDeviceWaitIdle(vk->device()) != VK_SUCCESS)
-        status = VK_ERROR_DEVICE_LOST;
-    }
     if (queueLock.owns_lock())
       queueLock.unlock();
-
-    if (entry.timeline)
-      m_submitTimeline.signal(entry.timeline);
 
     bool isFatalError = status != VK_SUCCESS &&
       (!entry.present.presenter || status == VK_ERROR_DEVICE_LOST);
@@ -227,6 +228,10 @@ namespace dxvk {
           m_checkpoints->printHangInfo();
       }
     }
+
+    // Publish a fatal error before waking waitForSubmission callers.
+    if (entry.timeline)
+      m_submitTimeline.signal(entry.timeline);
 
     entry.result = status;
 

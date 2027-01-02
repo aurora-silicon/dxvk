@@ -212,7 +212,7 @@ namespace dxvk {
     if (!fence)
       return E_INVALIDARG;
 
-    if (unlikely(m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+    if (unlikely(m_device->getDeviceStatus() != VK_SUCCESS))
       return DXGI_ERROR_DEVICE_REMOVED;
 
     EmitCs([
@@ -239,7 +239,7 @@ namespace dxvk {
     if (!fence)
       return E_INVALIDARG;
 
-    if (unlikely(m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+    if (unlikely(m_device->getDeviceStatus() != VK_SUCCESS))
       return DXGI_ERROR_DEVICE_REMOVED;
 
     if (unlikely(m_device->debugFlags().test(DxvkDebugFlag::Capture)))
@@ -477,7 +477,7 @@ namespace dxvk {
       {
         bool isCpuRead = MapType == D3D11_MAP_READ || MapType == D3D11_MAP_READ_WRITE;
 
-        if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)) {
+        if (unlikely(isCpuRead && m_device->getDeviceStatus() != VK_SUCCESS)) {
           pMappedResource->pData = nullptr;
           return DXGI_ERROR_DEVICE_REMOVED;
         }
@@ -487,7 +487,7 @@ namespace dxvk {
           return DXGI_ERROR_WAS_STILL_DRAWING;
         }
 
-        if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST)) {
+        if (unlikely(isCpuRead && m_device->getDeviceStatus() != VK_SUCCESS)) {
           pMappedResource->pData = nullptr;
           return DXGI_ERROR_DEVICE_REMOVED;
         }
@@ -559,7 +559,7 @@ namespace dxvk {
 
     bool isCpuRead = MapType == D3D11_MAP_READ || MapType == D3D11_MAP_READ_WRITE;
 
-    if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+    if (unlikely(isCpuRead && m_device->getDeviceStatus() != VK_SUCCESS))
       return DXGI_ERROR_DEVICE_REMOVED;
 
     VkFormat packedFormat = m_parent->LookupPackedFormat(
@@ -701,7 +701,7 @@ namespace dxvk {
       }
     }
 
-    if (unlikely(isCpuRead && m_device->getDeviceStatus() == VK_ERROR_DEVICE_LOST))
+    if (unlikely(isCpuRead && m_device->getDeviceStatus() != VK_SUCCESS))
       return DXGI_ERROR_DEVICE_REMOVED;
 
     // Mark the subresource as successfully mapped
